@@ -1,0 +1,67 @@
+name: CI (any ref)
+
+# Runs the `test` matrix of ci.yml on one exact commit and posts each result as a
+# commit status under the check name a push run uses, for example
+# `test (ubuntu-latest, 3.12)`. For main commits whose push run was cancelled.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Exact 40-hex commit SHA to test
+        required: true
+        type: string
+      suite:
+        description: CI stage to run; this repository has only main
+        required: false
+        default: main
+        type: choice
+        options: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          TARGET_SHA: ${{ inputs.ref }}
+        run: '[[ "$TARGET_SHA" =~ ^[0-9a-fA-F]{40}$ ]]'
+
+  ci:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ inputs.ref }}
+
+  status:
+    if: ${{ always() && needs.validate.result == 'success' }}
+    needs: [validate, ci]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_SHA: ${{ inputs.ref }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Post one status per test job
+        run: |
+          set -euo pipefail
+          # A cancelled or skipped job has no verdict, so it posts nothing.
+          gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | startswith("ci / test (")) | [.conclusion, (.name | ltrimstr("ci / "))] | @tsv' > jobs.tsv
+          cat jobs.tsv
+          test -s jobs.tsv
+          while IFS=$'\t' read -r conclusion name; do
+            case "$conclusion" in
+              success) state=success ;;
+              failure|timed_out) state=failure ;;
+              *) echo "$name: $conclusion, no status posted"; continue ;;
+            esac
+            gh api "repos/${GITHUB_REPOSITORY}/statuses/${TARGET_SHA}" \
+              -f state="$state" -f context="$name" -f target_url="$RUN_URL" \
+              -f description="exact-commit CI: $conclusion" --silent
+          done < jobs.tsv

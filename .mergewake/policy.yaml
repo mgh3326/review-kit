@@ -11,6 +11,7 @@ required_checks:
   - test (windows-latest, 3.10)
   - test (windows-latest, 3.12)
   - test (windows-latest, 3.14)
+any_ref_workflow: ci-any-ref.yml
 blocking:
   - paths: ['.github/workflows/**', '.mergewake/**', 'pyproject.toml', 'setup.py']
     reason: Verification, packaging and policy changes can bypass recovery controls.
