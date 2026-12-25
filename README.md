@@ -57,6 +57,29 @@ review-kit package ./review-package \
 
 The package contains `README_review_request.md`, a `videos/` directory with the validated `prep_video.py` outputs, and a `stills/` directory. Video parts use a strict decimal **45 MB** limit by default, below a 50 MB per-file limit; override it with `--max-mb`. Video packaging needs FFmpeg/ffprobe. Output directories must not already exist. Prepared video manifests contain the source path and probe metadata, so review the package contents before sharing.
 
+### Series: a set of recorder films for a reader
+
+A car recorder writes one drive as many short files. `series` puts them in time order, makes films and stills a person or a model can read, and writes down how the pieces fit:
+
+```bash
+review-kit series ./recorder-files -o ./reader --join --still 20010101-000100.mp4@12.5
+```
+
+The start time comes from the file name (`--name-time`, default `YYYYMMDD-HHMMSS` anywhere in the name), else from the film's creation time; a file with neither is refused by name. The new folder, which appears only when complete, holds:
+
+- `README.md` for the reader and `MANIFEST.json` (size and SHA256 of every output, source SHA256 and base names, settings, tool version), written last.
+- `borders.csv` / `borders.json`: each file against the one before, with the gap in seconds and `NEAR` (within 2 s), `GAP` or `OVERLAP`, and the groups of `NEAR` files. `NEAR` is a likely join, never a proven one. Files with identical content are listed once.
+- `films/`: one MP4 per source file, or one per `NEAR` group with `--join`, each under `--max-mb` (decimal, default 95), capped by `--height` (1080) and `--fps` (30). `map.csv` gives the source file and second for every second of every film.
+- `jumps.csv`: places where one frame differs from the next far more than the frames around it do. These are candidate cuts, not findings.
+- `sheets/`: a labelled still every `--every` seconds (2), three across 1600 px and at most 12 a sheet. `stills/`: full-size frames asked for with `--still FILE@SECONDS`.
+- `tags.csv`, when the films carry tags or a text track (a position, for example): every value by time.
+
+**Sound, container tags and text printed on the picture are kept by default.** Ask for removal: `--drop-audio`, `--strip-metadata` (tags and position or text tracks, including `tags.csv`), and `--cover x,y,w,h` (fractions of the picture, repeatable; a solid box burnt into films, sheets and stills). A box covers the picture only. Faces and number plates are not searched for. No written file contains an absolute path or the machine's user or host name; tag values that do are left out.
+
+Give one camera's files at a time (two cameras show as `OVERLAP`). Binary data tracks are reported but not decoded. The same function is importable as `review_kit.series.build(inputs, output, ...)`.
+
+`prep_video.py` itself is unchanged unless you pass `--relative-paths`, which keeps absolute paths, user and host names (and source tags) out of its manifest and README.
+
 ### Configure a profile
 
 Profiles are plain `KEY=VALUE` files at `~/.config/review-kit/<profile>.env`. Select one with `review-kit --profile <profile> ...` or `REVIEW_KIT_PROFILE`. Credentials can be supplied in environment variables. The optional `SUPABASE_ENV_FILE` and `S3_ENV_FILE` settings import a separate existing env file; no shell is evaluated. Values from the imported file sit below the profile, which sits below process environment variables.
@@ -390,7 +413,7 @@ On failure, completed clips are retained with `status: failed` and `ERROR.txt`; 
 ## Tests
 
 ```bash
-PYTHONPYCACHEPREFIX=/tmp/prep_video_pycache python3 test_prep_video.py && python3 test_review_kit.py && python3 test_drive_share.py && python3 test_site.py
+PYTHONPYCACHEPREFIX=/tmp/prep_video_pycache python3 test_prep_video.py && python3 test_review_kit.py && python3 test_series.py && python3 test_drive_share.py && python3 test_site.py
 ```
 
 On Windows or a different environment, choose a writable cache path or omit the environment assignment. Tests create tiny synthetic inputs and preserve results under `test_artifacts/`. Successful paths use real FFmpeg/ffprobe. Certain oversize, timeout, missing-tool, and validation-failure cases use explicit mocks. Tests cover audio/no audio, delayed/short audio, delayed-video rejection, odd dimensions, portrait, rotation 90, full/limited/unspecified color range (black/white pixel levels checked within ±3), a reproduction of the pre-fix full-range failure, HDR rejection, conflicting color tags, missing FFmpeg filters, one-frame clips, decimal/binary caps, strict size-cap and duration boundaries, silent inputs recorded as audio absent, Korean/space paths, collisions, bounded retries/floors, interruption without DONE, corrupted media, and final-metadata failure without DONE.
