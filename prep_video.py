@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Create size-limited, independently decodable review clips. Python 3.10+, FFmpeg."""
 import argparse
+import copy
 import csv
 import hashlib
 import io
@@ -9,6 +10,7 @@ import math
 import os
 import platform
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -28,6 +30,10 @@ HDR_TRANSFERS = {"smpte2084": "PQ (SMPTE ST 2084)", "arib-std-b67": "HLG (ARIB S
 HDR_SIDE_DATA = ("mastering display", "content light level", "dolby vision", "dovi")
 UNSPECIFIED = (None, "", "unknown", "unspecified", "reserved")
 REQUIRED_FILTERS = ("scale", "setsar", "fps", "format", "setparams")
+# An absolute path inside free text: a well-known POSIX root, a drive letter or a UNC share.
+ABSOLUTE_PATH = re.compile(
+    r"(?:(?<![\w./+-])/(?:Users|home|private|var|tmp|opt|usr|mnt|media|Volumes|root|srv|etc|run|data)/"
+    r"|(?<!\w)[A-Za-z]:[\\/]|\\\\(?=\w))[^\s'\"]*")
 
 
 def finite_positive(value):
@@ -69,6 +75,8 @@ def parser():
                      help="optional JPEG every N seconds of each output clip; timestamps in filenames/manifest")
     p.add_argument("--audio-origin", choices=("actual", "reconstructed", "unknown"), default="unknown")
     p.add_argument("-o", "--output-dir", type=Path, help="must not exist; default unique sibling folder")
+    p.add_argument("--relative-paths", action="store_true",
+                   help="write no absolute path, user or host name into the manifest and README")
     return p
 
 
@@ -241,7 +249,7 @@ def faststart(path):
     return b"moov" in boxes and b"mdat" in boxes and boxes.index(b"moov") < boxes.index(b"mdat")
 
 
-def validate(path, ffmpeg, ffprobe, timeout, planned_duration, cap_bytes, plan=None):
+def validate(path, ffmpeg, ffprobe, timeout, planned_duration, cap_bytes, plan=None, fps=30):
     if not 0 < path.stat().st_size < cap_bytes:
         raise PrepError("Output is empty or does not satisfy strict byte cap")
     metadata = probe(path, ffprobe, timeout)
@@ -277,19 +285,20 @@ def validate(path, ffmpeg, ffprobe, timeout, planned_duration, cap_bytes, plan=N
                         "failed: %s" % (" ".join("%s=%s" % kv for kv in observed.items()), ", ".join(failed)),
                         {"output_video": observed, "failed_conditions": failed})
     try:
-        if Fraction(v.get("avg_frame_rate", "0")) != 30:
-            raise ValueError("not 30fps")
+        if Fraction(v.get("avg_frame_rate", "0")) != fps:
+            raise ValueError("wrong frame rate")
     except (ValueError, ZeroDivisionError):
-        raise PrepError("Output frame rate is not 30fps")
+        raise PrepError("Output frame rate is not %dfps" % fps)
     video_duration = positive_number(v.get("duration"))
     actual_duration = positive_number(metadata.get("format", {}).get("duration"))
     if not video_duration or not actual_duration:
         raise PrepError("Output has no finite positive duration")
-    if abs(video_duration - planned_duration) > 2 / 30 + 0.02:
+    if abs(video_duration - planned_duration) > 2 / fps + 0.02:
         raise PrepError("Video duration drift exceeds 2 frames + 20 ms: planned %.6f, actual %.6f" %
                         (planned_duration, video_duration))
-    if actual_duration > planned_duration + 0.15:
-        raise PrepError("Container duration exceeds planned duration + 150 ms")
+    overrun = max(0.15, 2 / fps)
+    if actual_duration > planned_duration + overrun:
+        raise PrepError("Container duration exceeds planned duration + %d ms" % round(overrun * 1000))
     if audios and audios[0].get("codec_name") != "aac":
         raise PrepError("Expected AAC output audio")
     if not faststart(path):
@@ -299,14 +308,19 @@ def validate(path, ffmpeg, ffprobe, timeout, planned_duration, cap_bytes, plan=N
     return metadata, video_duration, actual_duration, bool(audios)
 
 
-def encode_command(ffmpeg, source, temporary, start, duration, height, bitrate, audio, in_range=None):
+def scale_filter(height, in_range=None):
+    """Scale to at most height, honouring the sample aspect ratio, into limited range."""
+    ranges = (":in_range=%s" % in_range if in_range else "") + ":out_range=limited"
+    return ("scale=w='max(2,trunc(iw*sar*min(1,%d/ih)/2)*2)':"
+            "h='max(2,trunc(ih*min(1,%d/ih)/2)*2)'%s,setsar=1") % (height, height, ranges)
+
+
+def encode_command(ffmpeg, source, temporary, start, duration, height, bitrate, audio, in_range=None,
+                   fps=30, tags=None):
     # Respect input sample aspect ratio; floor both dimensions to an even number.
     # Pixels are range-converted by the scaler; setparams then labels frames "tv" (a passthrough
     # scale keeps an unspecified tag, and FFmpeg 7+ lets frame tags override -color_range).
-    ranges = (":in_range=%s" % in_range if in_range else "") + ":out_range=limited"
-    scale = ("scale=w='max(2,trunc(iw*sar*min(1,%d/ih)/2)*2)':"
-             "h='max(2,trunc(ih*min(1,%d/ih)/2)*2)'%s,setsar=1,"
-             "fps=fps=30:round=up,format=yuv420p,setparams=range=tv") % (height, height, ranges)
+    scale = "%s,fps=fps=%d:round=up,format=yuv420p,setparams=range=tv" % (scale_filter(height, in_range), fps)
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
                "-ss", "%.9f" % start, "-i", str(source), "-t", "%.9f" % duration,
                "-map", "0:v:0", "-vf", scale, "-c:v", "libx264", "-preset", "veryfast",
@@ -316,8 +330,12 @@ def encode_command(ffmpeg, source, temporary, start, duration, height, bitrate, 
         command += ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "96k", "-ar", "48000"]
     else:
         command += ["-an"]
-    command += ["-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn",
-                "-movflags", "+faststart", "-f", "mp4", str(temporary)]
+    command += ["-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn"]
+    for key, value in (tags or {}).items():
+        command += ["-metadata", "%s=%s" % (key, value)]
+    # use_metadata_tags keeps keys that the plain MP4 muxer would silently drop.
+    command += ["-movflags", "+faststart+use_metadata_tags" if tags else "+faststart",
+                "-f", "mp4", str(temporary)]
     return command
 
 
@@ -346,7 +364,44 @@ def write_mapping(out, manifest):
     atomic_text(out / "REVIEW_README.md", "\n".join(lines) + "\n")
 
 
-def process(args):
+def relative_text(value, known):
+    """Replace the known absolute paths, then anything else that still looks like one."""
+    for path, name in known:
+        value = value.replace(path, name)
+    return ABSOLUTE_PATH.sub("<path>", value)
+
+
+def relative_manifest(manifest, known):
+    """A copy of the manifest without absolute paths, user names or host names."""
+    public = copy.deepcopy(manifest)
+    name = Path(manifest["source"]["path"]).name
+    public["source"]["path"] = name
+    probed = public["source"]["probe"]
+    probed.get("format", {})["filename"] = name
+    # Container tags are free text written by other programs; they can name accounts and machines.
+    for section in [probed.get("format", {})] + probed.get("streams", []):
+        section.pop("tags", None)
+    public["settings"].update(input=name, output_dir=".")
+    for key in ("argv", "python", "cwd", "tools"):
+        public["diagnostics"].pop(key, None)
+
+    def walk(value):
+        if isinstance(value, dict):
+            return {key: walk(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [walk(item) for item in value]
+        if isinstance(value, Path):
+            value = str(value)
+        return relative_text(value, known) if isinstance(value, str) else value
+
+    # The file name itself is not a path and must survive unchanged.
+    result = walk(public)
+    result["source"]["path"] = name
+    return result
+
+
+def process(args, fps=30, part_tags=None):
+    """Split args.input. fps and part_tags(start_seconds) are for callers inside review-kit."""
     if args.height < 2 or args.vkbps < args.min_vkbps:
         raise PrepError("--height must be >= 2 and --vkbps must be >= --min-vkbps")
     if args.attempts > 100:
@@ -424,18 +479,30 @@ def process(args):
         out.mkdir(parents=False, exist_ok=False)
     except FileExistsError:
         raise PrepError("Output directory already exists; choose a new path: %s" % out)
+    relative = getattr(args, "relative_paths", False)
+    settings = {**vars(args), "input": str(source), "output_dir": str(out)}
+    settings.pop("relative_paths", None)
+    if relative:
+        settings["relative_paths"] = True
+    # Longest first, so that a path inside the output folder is not cut by a shorter match.
+    known = sorted([(str(out) + os.sep, ""), (str(out), "."), (str(source), source.name),
+                    (ffmpeg, "ffmpeg"), (ffprobe, "ffprobe")], key=lambda pair: -len(pair[0]))
+
+    def public():
+        return relative_manifest(manifest, known) if relative else manifest
+
     manifest = {"schema_version": 1, "status": "running", "created_utc": stamp,
                 "source": {"path": str(source), "bytes": source_identity[2], "sha256": source_hash,
                            "probe": metadata, "duration_seconds": duration, "duration_basis": duration_basis,
                            "audio_present": audio, "audio_origin": args.audio_origin if audio else "absent"},
-                "settings": {**vars(args), "input": str(source), "output_dir": str(out),
+                "settings": {**settings,
                              "hard_cap_bytes_exclusive": cap_bytes, "size_unit": unit,
-                             "fps": 30, "audio_kbps": 96 if audio else 0,
+                             "fps": fps, "audio_kbps": 96 if audio else 0,
                              "planned_parts": count, "versions": versions,
                              "audio_selection": "first audio stream only; no generated/reconstructed audio",
                              "time_mapping": "relative to source playback origin; original = planned_start + local",
-                             "video_duration_tolerance_seconds": 2 / 30 + 0.02,
-                             "container_overrun_tolerance_seconds": 0.15},
+                             "video_duration_tolerance_seconds": 2 / fps + 0.02,
+                             "container_overrun_tolerance_seconds": max(0.15, 2 / fps)},
                 "color": plan,
                 "diagnostics": {"argv": sys.argv[:], "python": sys.executable, "cwd": os.getcwd(),
                                 "platform": {"system": platform.system(), "release": platform.release(),
@@ -443,7 +510,7 @@ def process(args):
                                 "tools": {"ffmpeg": ffmpeg, "ffprobe": ffprobe}},
                 "segments": [], "thumbnails": [], "encoding_attempts": []}
     try:
-        save_manifest(out, manifest)
+        save_manifest(out, public())
         for index in range(count):
             start = duration * index / count
             end = duration if index == count - 1 else duration * (index + 1) / count
@@ -452,12 +519,13 @@ def process(args):
             final = out / filename
             temporary = out / ("." + filename + ".incomplete.mp4")
             bitrate = args.vkbps
+            tags = part_tags(start) if part_tags else None
             for attempt in range(1, args.attempts + 1):
                 command = encode_command(ffmpeg, source, temporary, start, planned,
-                                         args.height, bitrate, audio, plan["in_range"])
+                                         args.height, bitrate, audio, plan["in_range"], fps, tags)
                 record = {"part": filename, "attempt": attempt, "video_kbps": bitrate, "command": command}
                 manifest["encoding_attempts"].append(record)
-                save_manifest(out, manifest)
+                save_manifest(out, public())
                 run(command, args.timeout)
                 size = temporary.stat().st_size
                 record["bytes"] = size
@@ -473,7 +541,7 @@ def process(args):
                                     (filename, attempt, args.attempts, size, cap_bytes, args.min_vkbps))
                 bitrate = next_bitrate
             checked, video_duration, actual_duration, has_audio = validate(
-                temporary, ffmpeg, ffprobe, args.timeout, planned, cap_bytes, plan)
+                temporary, ffmpeg, ffprobe, args.timeout, planned, cap_bytes, plan, fps)
             record["result"] = "validated"
             # Hard-link creation is atomic and refuses an existing destination (no overwrite race).
             os.link(str(temporary), str(final))
@@ -488,8 +556,8 @@ def process(args):
                        "color_range": checked["streams"][0].get("color_range"),
                        "pix_fmt": checked["streams"][0].get("pix_fmt"), "validated_full_decode": True}
             manifest["segments"].append(segment)
-            save_manifest(out, manifest)
-            write_mapping(out, manifest)
+            save_manifest(out, public())
+            write_mapping(out, public())
             if args.thumbnail_every:
                 thumb_count = math.ceil(planned / args.thumbnail_every)
                 if thumb_count > 10000:
@@ -507,14 +575,14 @@ def process(args):
                     manifest["thumbnails"].append({"file": name, "part": filename,
                                                    "local_seconds": local, "original_seconds": start + local,
                                                    "sha256": sha256(thumbnail)})
-                save_manifest(out, manifest)
+                save_manifest(out, public())
             print("%s: %.3f–%.3fs, %d bytes, audio=%s" %
                   (filename, start, end, segment["bytes"], segment["audio_origin"]), flush=True)
         if identity(source) != source_identity or sha256(source) != source_hash:
             raise PrepError("Source changed during processing; outputs cannot be certified")
         manifest["status"] = "complete"
-        save_manifest(out, manifest)
-        write_mapping(out, manifest)
+        save_manifest(out, public())
+        write_mapping(out, public())
         atomic_text(out / "DONE.txt", "Validated %d parts. Every MP4 is strictly below %d bytes.\n"
                     "See manifest.json, segments.csv and REVIEW_README.md.\n" % (count, cap_bytes))
     except Exception as exc:
@@ -526,9 +594,9 @@ def process(args):
             manifest["diagnostics"]["failure"] = exc.details
         for temporary in out.glob(".*.incomplete.mp4"):
             temporary.unlink(missing_ok=True)
-        save_manifest(out, manifest)
-        write_mapping(out, manifest)
-        atomic_text(out / "ERROR.txt", str(exc) + "\n")
+        save_manifest(out, public())
+        write_mapping(out, public())
+        atomic_text(out / "ERROR.txt", (relative_text(str(exc), known) if relative else str(exc)) + "\n")
         raise PrepError("%s\nPartial results (no DONE): %s" % (exc, out))
     print("DONE: " + str(out), flush=True)
     return out

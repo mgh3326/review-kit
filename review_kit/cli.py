@@ -100,6 +100,10 @@ def _parser():
 
     _site_parser(commands)
 
+    from . import series
+    series.add_arguments(commands.add_parser(
+        "series", help="order recorder films, split them and make stills for a reader"))
+
     package = commands.add_parser("package", help="assemble videos, stills and a review request")
     package.add_argument("output", type=Path)
     package.add_argument("--video", action="append", default=[], type=Path,
@@ -394,6 +398,9 @@ def main(argv=None):
             return _run_board_command(args)
         if args.command == "site":
             return _run_site(args)
+        if args.command == "series":
+            from . import series
+            return series.main_from_args(args)
         config, backend, ledger_path = _backend_and_ledger(args)
         if args.command == "share" and args.share_command == "upload":
             manifest = _load_drive_manifest(args.drive_manifest)
@@ -452,6 +459,9 @@ def main(argv=None):
     except (OSError, ValueError, RuntimeError) as exc:
         print("ERROR: %s" % str(exc), file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+        return 130
     return 0
 
 

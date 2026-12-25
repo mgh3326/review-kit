@@ -29,6 +29,29 @@ review-kit package ./review-package \
 
 패키지에는 `README_review_request.md`, `videos/`의 검증된 분할 결과, `stills/`의 이미지가 들어갑니다. 영상 조각은 기본적으로 파일마다 **십진 45 MB 미만**으로 만듭니다. `--max-mb`로 변경할 수 있습니다. 동영상 패키징에는 FFmpeg/ffprobe가 필요하고, 출력 폴더는 미리 존재하면 안 됩니다. 영상 변환 manifest에는 원본 경로와 ffprobe 메타데이터가 포함되므로 공유 전에 패키지 내용을 확인하세요.
 
+### series: 블랙박스 영상 묶음을 읽는 사람에게 넘기기
+
+블랙박스는 한 번의 주행을 짧은 파일 여러 개로 남깁니다. `series`는 이를 시간순으로 정리해, 사람이나 모델이 읽을 영상·스틸과 조각이 어떻게 이어지는지를 새 폴더에 만듭니다.
+
+```bash
+review-kit series ./recorder-files -o ./reader --join --still 20010101-000100.mp4@12.5
+```
+
+시작 시각은 파일 이름(`--name-time`, 기본 `YYYYMMDD-HHMMSS`가 이름 어디에든 있으면 됨)에서, 없으면 영상의 creation_time에서 가져옵니다. 둘 다 없으면 그 파일 이름을 알리고 거부합니다. 출력 폴더는 완성됐을 때만 나타나며 다음을 담습니다.
+
+- 읽는 사람용 `README.md`(영어)와 `MANIFEST.json`(모든 출력의 크기·SHA256, 원본 SHA256과 파일 이름, 설정, 도구 버전). 마지막에 씁니다.
+- `borders.csv`/`borders.json`: 앞 파일과의 간격(초)과 `NEAR`(2초 이내)·`GAP`·`OVERLAP`, 그리고 `NEAR` 묶음. `NEAR`는 이어질 가능성이 높다는 뜻이지 증명이 아닙니다. 내용이 같은 파일은 한 번만 올립니다.
+- `films/`: 원본당 MP4 하나, `--join`이면 `NEAR` 묶음당 하나. 각각 `--max-mb`(십진, 기본 95) 미만이고 `--height`(1080)·`--fps`(30)를 넘지 않습니다. `map.csv`는 모든 출력의 매 초가 어느 원본의 몇 초인지 알려 줍니다.
+- `jumps.csv`: 주변 프레임보다 훨씬 크게 달라지는 지점입니다. 장면 끊김 **후보**일 뿐입니다.
+- `sheets/`: `--every`초(기본 2)마다 라벨이 붙은 스틸. 1600 px에 한 줄 3장, 한 장에 최대 12장. `stills/`: `--still 파일@초`로 요청한 원본 크기 프레임.
+- `tags.csv`: 영상에 태그나 텍스트 트랙(예: 위치)이 있으면 모든 값을 시간순으로 적습니다.
+
+**소리, 컨테이너 태그, 화면에 찍힌 글자는 기본으로 남깁니다.** 빼려면 `--drop-audio`, `--strip-metadata`(태그와 위치·텍스트 트랙, `tags.csv` 포함), `--cover x,y,w,h`(화면 비율, 반복 가능. 영상·시트·스틸에 단색 상자를 새겨 넣음)를 씁니다. 상자는 화면만 가립니다. 얼굴과 번호판은 찾지 않습니다. 어떤 출력 파일에도 절대 경로나 이 기기의 사용자·호스트 이름을 쓰지 않으며, 그런 값이 든 태그는 뺍니다.
+
+카메라 한 대의 파일을 한 번에 넘기세요(두 대를 섞으면 `OVERLAP`으로 나옵니다). 이진 데이터 트랙은 있다고만 알리고 해석하지 않습니다. `review_kit.series.build(inputs, output, ...)`로 가져다 쓸 수도 있습니다.
+
+`prep_video.py`는 `--relative-paths`를 주지 않으면 그대로입니다. 주면 manifest와 README에 절대 경로·사용자·호스트 이름(과 원본 태그)을 쓰지 않습니다.
+
 ### 프로필과 저장소 설정
 
 프로필은 `~/.config/review-kit/<프로필>.env`의 `KEY=VALUE` 형식 파일입니다. `review-kit --profile <프로필> ...` 또는 `REVIEW_KIT_PROFILE`로 선택합니다. 환경 변수로 값과 자격 증명을 지정할 수도 있습니다. `SUPABASE_ENV_FILE`과 `S3_ENV_FILE`은 기존 별도 env 파일을 읽으며 셸 명령을 실행하지 않습니다. 우선순위는 가져온 파일 < 프로필 < 프로세스 환경 변수입니다.
@@ -394,7 +417,7 @@ python3 prep_video.py recording.mp4 --min-vkbps 2500 --vkbps 5000
 ## 테스트
 
 ```bash
-PYTHONPYCACHEPREFIX=/tmp/prep_video_pycache python3 test_prep_video.py && python3 test_review_kit.py && python3 test_drive_share.py && python3 test_site.py
+PYTHONPYCACHEPREFIX=/tmp/prep_video_pycache python3 test_prep_video.py && python3 test_review_kit.py && python3 test_series.py && python3 test_drive_share.py && python3 test_site.py
 ```
 
 설치된 FFmpeg로 0.017~1.4초 합성 영상을 생성합니다. 실제 기기 녹음이 아니며 생성 오디오는 테스트에서 `reconstructed`로 표기합니다. 음성/무음·홀수 크기·세로·회전 90·전체/제한/미지정 색 범위(흑/백 픽셀 값 ±3 검사)·수정 전 전체 범위 실패 재현·HDR 거부·색 태그 충돌·필터 부재·초단편·십진/이진 바이트 제한·입력 오류·도구 부재·출력 충돌·손상/시간 초과·검증 실패·재시도 상한/복구를 검사합니다. 재시도 크기 초과·디코딩 실패·시간 초과는 결정적인 검증을 위해 일부 함수를 모의 처리하며, 정상 변환·디코딩·크기/해시 검사는 실제 도구를 사용합니다. 결과는 `test_artifacts/test_results.json`, 로그와 합성 산출물로 남습니다. 원본 실영상 전체를 인코딩하지 않습니다.
