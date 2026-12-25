@@ -4,6 +4,23 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Called by ci-any-ref.yml to test one exact commit of main.
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit SHA to test; empty means the commit of the event
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+# A newer push cancels the older run of the same ref. A called run keeps its own
+# group: github.ref is main there too, and it must not cancel a push run.
+concurrency:
+  group: ci-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -15,6 +32,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: ${{ matrix.python-version }}
@@ -36,16 +55,24 @@ jobs:
 
       - name: Run tests
         shell: bash
+        env:
+          TARGET_SHA: ${{ inputs.ref }}
         run: |
           python test_prep_video.py
           python test_review_kit.py
-          python test_series.py
-          python test_site.py
-          python test_drive_share.py
+          # An older commit tested by ci-any-ref.yml may not have these yet.
+          for t in test_series.py test_site.py test_drive_share.py; do
+            if [ -n "$TARGET_SHA" ] && [ ! -f "$t" ]; then
+              echo "skip $t: not in this commit"
+            else
+              python "$t"
+            fi
+          done
 
   # `review-kit site build` on the synthetic fixtures with the pinned Node and
   # nimbus packages: proves the generated MDX builds and stays inert.
   site:
+    if: ${{ !inputs.ref }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
