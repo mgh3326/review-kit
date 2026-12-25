@@ -44,6 +44,17 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TARGET_SHA: ${{ inputs.ref }}
+      # The required_checks of .mergewake/policy.yaml. Update both with the matrix.
+      EXPECTED: |
+        test (ubuntu-latest, 3.10)
+        test (ubuntu-latest, 3.12)
+        test (ubuntu-latest, 3.14)
+        test (macos-latest, 3.10)
+        test (macos-latest, 3.12)
+        test (macos-latest, 3.14)
+        test (windows-latest, 3.10)
+        test (windows-latest, 3.12)
+        test (windows-latest, 3.14)
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Post one status per test job
@@ -54,7 +65,15 @@ jobs:
             "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
             --jq '.jobs[] | select(.name | startswith("ci / test (")) | [.conclusion, (.name | ltrimstr("ci / "))] | @tsv' > jobs.tsv
           cat jobs.tsv
-          test -s jobs.tsv
+          # Every expected check must have a job, or the commit cannot be judged.
+          missing=0
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            if ! cut -f2 jobs.tsv | grep -qxF -- "$name"; then
+              echo "::error::no job reported $name"
+              missing=1
+            fi
+          done <<< "$EXPECTED"
           while IFS=$'\t' read -r conclusion name; do
             case "$conclusion" in
               success) state=success ;;
@@ -65,3 +84,4 @@ jobs:
               -f state="$state" -f context="$name" -f target_url="$RUN_URL" \
               -f description="exact-commit CI: $conclusion" --silent
           done < jobs.tsv
+          exit "$missing"
