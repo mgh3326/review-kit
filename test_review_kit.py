@@ -1,4 +1,4 @@
-"""Network-free tests for sharing, cleanup, path safety and AWS SigV4."""
+"""Tests for review material, packaging and sharing."""
 import contextlib
 import datetime as dt
 import hashlib
@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 import urllib.parse
 
-from review_kit import board
+from review_kit import board, play
 from review_kit import cli
 from review_kit import miro
 from review_kit.backends import (S3Backend, _supabase_object_missing, create_backend,
@@ -632,6 +632,39 @@ class S3EnvFileTests(unittest.TestCase):
         self.assertIn("Storage:", out.getvalue())
         for secret in leaked + ("acct123",):
             self.assertNotIn(secret, out.getvalue())
+
+
+class PlayTests(unittest.TestCase):
+    def test_steps(self):
+        steps = [{"action": "drag", "points": [[0, 5, 0], [1, 2, 30]]},
+                 {"action": "wait", "until": "true", "timeout": 50}]
+        self.assertEqual(play.parse_steps(steps), steps)
+        for bad in (None, [{}], [{"action": "wait", "ms": -1}],
+                    [{"action": "wait", "ms": 10, "until": "true"}],
+                    [{"action": "wait", "until": "false", "timeout": float("inf")}],
+                    [{"action": "drag", "points": [[0, 5, 0], [2, 4, 0]]}],
+                    [{"action": "tap", "x": True, "y": 0}],
+                    [{"action": "still", "name": "../escape"}]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                play.parse_steps(bad)
+
+    def test_websocket(self):
+        # Fragmented text, ping, then a 64-bit continuation.
+        stream = io.BytesIO(b'\x01\x01[\x89\x01?\x80\x7f' + struct.pack("!Q", 65538)
+                            + b" " * 65536 + b"1]\x88\x00")
+        sock = mock.Mock()
+        sock.recv = lambda n: stream.read(min(n, 37))
+        ws = play.WebSocket(sock)
+        self.assertEqual(ws.receive(), [1])
+        reply = sock.sendall.call_args.args[0]
+        self.assertEqual(reply[:2], b"\x8a\x81")
+        self.assertEqual(reply[2] ^ reply[6], ord("?"))
+        ws.send(b"a" * 128)
+        frame = sock.sendall.call_args.args[0]
+        self.assertEqual(frame[:4], b"\x81\xfe\x00\x80")
+        self.assertEqual(bytes(a ^ b for a, b in zip(frame[4:8], frame[8:12])), b"aaaa")
+        with self.assertRaises(RuntimeError):
+            ws.receive()
 
 
 class PackageTests(unittest.TestCase):
