@@ -29,9 +29,16 @@ def _load_drive_manifest(path):
     return value
 
 
+class _CommandParser(argparse.ArgumentParser):
+    def error(self, message):
+        if self.prog.split()[1:2] == ["round"]:
+            message = "invalid round arguments"
+        super().error(message)
+
+
 def _parser():
-    parser = argparse.ArgumentParser(prog="review-kit",
-                                     description="Prepare, package and share review material")
+    parser = _CommandParser(prog="review-kit",
+                            description="Prepare, package and share review material")
     parser.add_argument("--profile", default=os.environ.get("REVIEW_KIT_PROFILE", "default"),
                         help="profile name under ~/.config/review-kit (or set REVIEW_KIT_PROFILE)")
     parser.add_argument("--config", help="explicit profile .env file")
@@ -374,6 +381,8 @@ def _run_verify(args):
 def main(argv=None):
     parser = _parser()
     args, rest = parser.parse_known_args(argv)
+    if args.command == "round" and rest:
+        parser.error("invalid round arguments")
     if args.command != "share" and rest:
         parser.error("unrecognized arguments: %s" % " ".join(rest))
     if args.command == "share" and rest[:1] == ["upload"]:

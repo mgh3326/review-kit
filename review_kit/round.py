@@ -1,7 +1,9 @@
 """Collect local review answers and prepare a second look."""
+from contextlib import contextmanager
 import filecmp
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -284,72 +286,113 @@ def _again(state, root, ko):
         _publish(root / f"again-{name}.md", "\n".join(lines).encode())
 
 
+def _render_pair(state, root, row):
+    where = row["where"]
+    material = state["material"]
+    before = next((p for p in material if Path(p).name == where), None)
+    if not before and len(material) == 1:
+        before = material[0]
+    if not before:
+        raise ValueError("Use a picture name or a time in a single film")
+    command = ["ffmpeg", "-nostdin", "-v", "error"]
+    if re.fullmatch(r"(?:\d+:){0,2}\d+(?:\.\d+)?", where):
+        seconds = 0.0
+        for part in where.split(":"):
+            seconds = seconds * 60 + float(part)
+        command.extend(["-ss", str(seconds)])
+    scale = ("scale=640:480:force_original_aspect_ratio=decrease,"
+             "pad=640:480:(ow-iw)/2:(oh-ih)/2,setsar=1")
+    command.extend(["-i", str((root / before).resolve()), "-i", str((root / row["after"]).resolve()),
+                    "-filter_complex", f"[0:v]{scale}[a];[1:v]{scale}[b];[a][b]hstack",
+                    "-frames:v", "1", "-map_metadata", "-1", "-f", "rawvideo",
+                    "-pix_fmt", "rgb24", "pipe:1"])
+    result = subprocess.run(command, capture_output=True, timeout=60)
+    if result.returncode or len(result.stdout) != 1280 * 480 * 3:
+        raise ValueError("Cannot make sheet for #%d" % row["number"])
+    canvas = Canvas(1280, 512)
+    canvas.text(10, 6, str(row["number"]))
+    canvas.paste(0, 32, 1280, 480, result.stdout)
+    encoded = subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                              "-s", "1280x512", "-i", "pipe:0", "-frames:v", "1",
+                              "-f", "image2pipe", "-c:v", "png", "pipe:1"],
+                             input=canvas.data, capture_output=True, timeout=60)
+    if encoded.returncode or not encoded.stdout:
+        raise ValueError("Cannot encode sheet")
+    return encoded.stdout
+
+
 def _sheet(state, root):
+    previous = state.get("sheets", {})
+    current = {}
     for row in state["findings"]:
         if row["number"] != row["group"] or not row["after"]:
             continue
-        where = row["where"]
-        material = state["material"]
-        before = next((p for p in material if Path(p).name == where), None)
-        if not before and len(material) == 1:
-            before = material[0]
-        if not before:
-            raise ValueError("Use a picture name or a time in a single film")
-        command = ["ffmpeg", "-nostdin", "-v", "error"]
-        if re.fullmatch(r"(?:\d+:){0,2}\d+(?:\.\d+)?", where):
-            seconds = 0.0
-            for part in where.split(":"):
-                seconds = seconds * 60 + float(part)
-            command.extend(["-ss", str(seconds)])
-        scale = ("scale=640:480:force_original_aspect_ratio=decrease,"
-                 "pad=640:480:(ow-iw)/2:(oh-ih)/2,setsar=1")
-        command.extend(["-i", str((root / before).resolve()), "-i", str((root / row["after"]).resolve()),
-                        "-filter_complex", f"[0:v]{scale}[a];[1:v]{scale}[b];[a][b]hstack",
-                        "-frames:v", "1", "-map_metadata", "-1", "-f", "rawvideo",
-                        "-pix_fmt", "rgb24", "pipe:1"])
-        result = subprocess.run(command, capture_output=True, timeout=60)
-        if result.returncode or len(result.stdout) != 1280 * 480 * 3:
-            raise ValueError("Cannot make sheet for #%d" % row["number"])
-        canvas = Canvas(1280, 512)
-        canvas.text(10, 6, str(row["number"]))
-        canvas.paste(0, 32, 1280, 480, result.stdout)
-        encoded = subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-                                  "-s", "1280x512", "-i", "pipe:0", "-frames:v", "1",
-                                  "-f", "image2pipe", "-c:v", "png", "pipe:1"],
-                                 input=canvas.data, capture_output=True, timeout=60)
-        if encoded.returncode or not encoded.stdout:
-            raise ValueError("Cannot encode sheet")
-        _publish(root / f"sheet-{row['number']}.png", encoded.stdout)
+        name = f"sheet-{row['number']}.png"
+        path = root / name
+        data = _render_pair(state, root, row)
+        digest = hashlib.sha256(data).hexdigest()
+        if path.exists():
+            existing = hashlib.sha256(path.read_bytes()).hexdigest()
+            if existing not in (previous.get(name), digest):
+                raise ValueError("A different file occupies a sheet name")
+        _publish(path, data)
+        current[name] = digest
+
+    # Retire only our own unchanged pairs, after all renders have succeeded.
+    for name in previous.keys() - current.keys():
+        if not re.fullmatch(r"sheet-[0-9]+\.png", name):
+            continue
+        path = root / name
+        if (path.is_file() and not path.is_symlink()
+                and hashlib.sha256(path.read_bytes()).hexdigest() == previous[name]):
+            path.unlink()
+    state["sheets"] = current
+
+
+@contextmanager
+def _round_lock(root):
+    # round.json changes inode on publication. Lock a stable sibling instead.
+    with (root / ".round.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def run_round(args):
     root = args.directory
     ko = args.lang == "ko"
-    private = private_matcher()
+    private = private_matcher(min_length=1)
     try:
         if args.action == "new":
             _new_round(args, private)
             return 0
-        path = root / "round.json"
-        state = json.loads(path.read_text(encoding="utf-8"))
-        ko = (args.lang or state["lang"]) == "ko"
-        if args.action == "status":
-            return _status(state, root, ko)
-        if args.action == "summary":
-            _summary(state, root, ko)
-        elif args.action == "again":
-            _again(state, root, ko)
-        elif args.action == "sheet":
-            _sheet(state, root)
-        else:
-            if args.action == "add":
+        with _round_lock(root):
+            path = root / "round.json"
+            state = json.loads(path.read_text(encoding="utf-8"))
+            ko = (args.lang or state["lang"]) == "ko"
+            if args.action == "status":
+                return _status(state, root, ko)
+            if args.action == "summary":
+                _summary(state, root, ko)
+                return 0
+            if args.action == "again":
+                _again(state, root, ko)
+                return 0
+            if args.action == "sheet":
+                _sheet(state, root)
+            elif args.action == "add":
                 _add(state, args, private, ko)
             elif args.action == "same":
                 _join(state, args.numbers)
             elif args.action == "set":
                 _set(state, args, private)
             _publish(path, _encode(state))
-        return 0
+            return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
         message = str(exc) if type(exc) is ValueError and not private(str(exc)) else "Check round files and inputs"
         print("검토 자료와 입력값을 확인해 주세요." if ko else message, file=sys.stderr)
