@@ -691,6 +691,25 @@ class PlayTests(unittest.TestCase):
         self.assertEqual(rec.frames[0][1].read_bytes(), b"abc")
         self.assertIsNotNone(rec.log["first_picture"])
 
+    def test_scaled_screencast_metadata(self):
+        rec = self.recording()
+
+        def command(method, **params):
+            if method == "Page.navigate":
+                for width, height in ((800, 600), (390, 844)):
+                    rec.event("Page.screencastFrame", dict(sessionId=1, data="YWJj",
+                              metadata=dict(deviceWidth=width, deviceHeight=height)))
+                rec.event("Page.loadEventFired", {})
+            return {"data": ""}
+
+        rec.client.call.side_effect = command
+        rec.navigate("about:blank", (390, 844), 3, 4)
+        self.assertEqual(rec.frames[0][1].read_bytes(), b"abc")
+        self.assertEqual(rec.pixels, (1170, 2532))
+        rec.client.send.assert_any_call("Emulation.setVisibleSize", width=390, height=844)
+        rec.client.call.assert_any_call("Page.startScreencast", format="jpeg", quality=88,
+                                        maxWidth=1170, maxHeight=2532)
+
     def test_socket_requests(self):
         rec = self.recording("https://" + play.LOOPBACK)
         for i, port in enumerate(("", ":9000")):
@@ -826,6 +845,21 @@ class BrowserPlayTests(unittest.TestCase):
                  {"action": "wait", "until": "document.querySelector('input').value === 'ab'",
                   "timeout": 500}]
         self.assertEqual(self.record(html, steps), 0)
+
+    def test_scaled_animation(self):
+        # No still or mark can supply the intermediate black frame.
+        steps = [{"action": "wait", "ms": 300},
+                 {"action": "wait", "until": "(document.body.style.background='black', true)"},
+                 {"action": "wait", "ms": 500},
+                 {"action": "wait", "until": "(document.body.style.background='white', true)"},
+                 {"action": "wait", "ms": 300}]
+        self.assertEqual(self.record("", steps, "--scale", "3"), 0)
+        film = self.out / "film.mp4"
+        pixels = subprocess.check_output(["ffmpeg", "-v", "error", "-i", film, "-vf",
+                                          "scale=1:1,format=gray", "-f", "rawvideo", "-"])
+        self.assertGreater(max(pixels[:9]), 180)
+        self.assertLess(min(pixels[9:-9]), 70)
+        self.assertGreater(pixels[-1], 180)
 
     def test_timeline(self):
         html = """<script>

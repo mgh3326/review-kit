@@ -329,10 +329,10 @@ class Recording:
             stamp = meta.get("timestamp", time.time()) - self.wall
             if not self.capturing or stamp < 0:
                 return
-            if (meta["deviceWidth"], meta["deviceHeight"]) != self.pixels:
+            if (meta["deviceWidth"], meta["deviceHeight"]) != self.viewport:
                 if not self.resized:
                     self.resized = True
-                    self.client.send("Emulation.setVisibleSize", width=self.pixels[0], height=self.pixels[1])
+                    self.client.send("Emulation.setVisibleSize", width=self.viewport[0], height=self.viewport[1])
                 return
             frame = self.work / f"source{len(self.frames)}.jpg"
             frame.write_bytes(base64.b64decode(params["data"]))
@@ -378,6 +378,9 @@ class Recording:
 
     def navigate(self, page, size, scale, slow):
         width, height = size
+        # DevTools reports and resizes the visible surface in device-independent
+        # units. Only the screencast limits and encoder use physical pixels.
+        self.viewport = size
         self.pixels = width * scale, height * scale
         c = self.client
         for domain in ("Page", "Network", "Runtime"):
@@ -387,7 +390,7 @@ class Recording:
         c.call("Emulation.setTouchEmulationEnabled", enabled=True)
         c.call("Emulation.setCPUThrottlingRate", rate=slow)
         c.call("Page.startScreencast", format="jpeg", quality=88,
-               maxWidth=width * scale, maxHeight=height * scale)
+               maxWidth=self.pixels[0], maxHeight=self.pixels[1])
         # Ignore the initial blank target and measure from the navigation.
         self.loaded = False
         self.start = time.monotonic()
