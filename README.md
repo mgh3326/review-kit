@@ -108,6 +108,25 @@ Give one camera's files at a time (two cameras show as `OVERLAP`). Binary data t
 
 `prep_video.py` itself is unchanged unless you pass `--relative-paths`, which keeps absolute paths, user and host names (and source tags) out of its manifest and README.
 
+### Round: collect findings and ask for a second look
+
+Start with local pictures or a film. Give each reviewer their own `request-NAME.md` and the files in `material/`. Keep `round.json` with the organizer. Use `blind` for first impressions without context, `motion` for timing, `picture` for visibility, `sound` for audio, `rules` for expectations, `compare` for two versions or `again` for willingness to continue.
+
+```bash
+review-kit round new review --title "First screen" --context "Check the new menu" \
+  --material menu.png --reviewer A:blind B:picture
+review-kit round add review --reviewer A a.md
+review-kit round add review --reviewer B b.md
+review-kit round same review 1 2
+review-kit round set review 1 fix --note "Raised contrast" --after updated.png
+review-kit round sheet review
+review-kit round again review
+review-kit round status review
+review-kit round summary review
+```
+
+Fill in the five columns in the request, for example `| menu.png | Dim label | big | Raise contrast | seen |`. Use a picture name or a time such as `00:12` in a single film. The round keeps answers and reports unread lines. Joined numbers share a decision. Give a reason for `later` or `no`. Only `sheet` needs FFmpeg. It writes numbered before/after pairs. Give each reviewer their own `again-NAME.md` with the pictures it links to. Status returns 1 for undecided blockers or big findings and fixes missing pictures, 0 when clear. Summary prints to the terminal. Add `--lang ko` to `new` for Korean. Use public file names and aliases. Local paths and machine details in text are masked. Media files are copied as supplied.
+
 ### Configure a profile
 
 Profiles are plain `KEY=VALUE` files at `~/.config/review-kit/<profile>.env`. Select one with `review-kit --profile <profile> ...` or `REVIEW_KIT_PROFILE`. Credentials can be supplied in environment variables. The optional `SUPABASE_ENV_FILE` and `S3_ENV_FILE` settings import a separate existing env file; no shell is evaluated. Values from the imported file sit below the profile, which sits below process environment variables.

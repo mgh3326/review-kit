@@ -29,9 +29,16 @@ def _load_drive_manifest(path):
     return value
 
 
+class _CommandParser(argparse.ArgumentParser):
+    def error(self, message):
+        if self.prog.split()[1:2] == ["round"]:
+            message = "invalid round arguments"
+        super().error(message)
+
+
 def _parser():
-    parser = argparse.ArgumentParser(prog="review-kit",
-                                     description="Prepare, package and share review material")
+    parser = _CommandParser(prog="review-kit",
+                            description="Prepare, package and share review material")
     parser.add_argument("--profile", default=os.environ.get("REVIEW_KIT_PROFILE", "default"),
                         help="profile name under ~/.config/review-kit (or set REVIEW_KIT_PROFILE)")
     parser.add_argument("--config", help="explicit profile .env file")
@@ -100,9 +107,11 @@ def _parser():
 
     _site_parser(commands)
 
-    from . import play, series
+    from . import play, round as review_round, series
     play.add_arguments(commands.add_parser(
         "play", help="record a scripted phone session on a web page"))
+    review_round.add_round_arguments(commands.add_parser(
+        "round", help="collect findings and prepare a second review"))
     series.add_arguments(commands.add_parser(
         "series", help="order recorder films, split them and make stills for a reader"))
 
@@ -375,6 +384,8 @@ def _run_verify(args):
 def main(argv=None):
     parser = _parser()
     args, rest = parser.parse_known_args(argv)
+    if args.command == "round" and rest:
+        parser.error("invalid round arguments")
     if args.command != "share" and rest:
         parser.error("unrecognized arguments: %s" % " ".join(rest))
     if args.command == "share" and rest[:1] == ["upload"]:
@@ -392,6 +403,9 @@ def main(argv=None):
             return _run_share_gc(args)
         if args.command == "import-ledger":
             return _run_import_ledger(args)
+        if args.command == "round":
+            from .round import run_round
+            return run_round(args)
         if args.command == "package":
             _run_package(args)
             return 0
