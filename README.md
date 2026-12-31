@@ -57,6 +57,34 @@ review-kit package ./review-package \
 
 The package contains `README_review_request.md`, a `videos/` directory with the validated `prep_video.py` outputs, and a `stills/` directory. Video parts use a strict decimal **45 MB** limit by default, below a 50 MB per-file limit; override it with `--max-mb`. Video packaging needs FFmpeg/ffprobe. Output directories must not already exist. Prepared video manifests contain the source path and probe metadata, so review the package contents before sharing.
 
+### Play a page on a phone-sized screen
+
+Use an HTTP(S) URL or a local HTML file. Install Chrome or Chromium and FFmpeg with libx264. Choose the browser with `--chrome PATH` or `CHROME` if automatic detection fails. Each run uses an empty temporary profile. Use a trusted script because the wait expression runs JavaScript on the page.
+
+Save this array as `steps.json`. Coordinates are CSS pixels from the upper left. Times are milliseconds. Drag points are `[x,y,elapsed]` starting at zero. A conditional wait polls until true for up to 5000 ms by default.
+
+```json
+[
+  {"action":"wait","until":"document.querySelector('button') !== null","timeout":3000},
+  {"action":"tap","x":120,"y":240},
+  {"action":"wait","ms":500},
+  {"action":"mark","name":"opened"},
+  {"action":"drag","points":[[120,480,0],[120,360,150],[120,240,300]]},
+  {"action":"hold","x":120,"y":240,"ms":600},
+  {"action":"key","key":"Enter"},
+  {"action":"still","name":"result"}
+]
+```
+
+```bash
+review-kit play ./index.html -o ./session --steps steps.json
+review-kit package ./request --play ./session
+```
+
+The defaults are `--size 390x844 --scale 3 --slow 4 --max-mb 45`. Scale sets the device pixel ratio. Slow sets Chrome's CPU throttling factor. Use `--no-touch-marks` to omit the rings drawn on the film. Stills use unique names with letters A–Z, digits, underscores or hyphens.
+
+Open `README.md` in the new folder for marks, `film.mp4` (silent, 30 fps, below the decimal MB limit), `first-10s.mp4` and `stills/`. The log records seconds from navigation, console messages, errors, failed and outside requests by number, bytes loaded and first picture time. `MANIFEST.json` lists file sizes and hashes. Page errors and wait timeouts return 1 and keep the recording with the reason at the top. Check visible page content before sharing. The package copies the whole folder into `play/`.
+
 ### Series: a set of recorder films for a reader
 
 A car recorder writes one drive as many short files. `series` puts them in time order, makes films and stills a person or a model can read, and writes down how the pieces fit:

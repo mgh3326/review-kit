@@ -29,6 +29,34 @@ review-kit package ./review-package \
 
 패키지에는 `README_review_request.md`, `videos/`의 검증된 분할 결과, `stills/`의 이미지가 들어갑니다. 영상 조각은 기본적으로 파일마다 **십진 45 MB 미만**으로 만듭니다. `--max-mb`로 변경할 수 있습니다. 동영상 패키징에는 FFmpeg/ffprobe가 필요하고, 출력 폴더는 미리 존재하면 안 됩니다. 영상 변환 manifest에는 원본 경로와 ffprobe 메타데이터가 포함되므로 공유 전에 패키지 내용을 확인하세요.
 
+### play: 휴대폰 화면에서 페이지 조작 녹화
+
+로컬 HTML 파일이나 HTTP(S) 주소를 지정합니다. Chrome 또는 Chromium과 libx264를 지원하는 FFmpeg가 필요합니다. 브라우저를 찾지 못하면 `--chrome PATH`나 `CHROME`으로 지정하세요. 실행할 때마다 빈 임시 프로필을 만듭니다. 대기 조건은 페이지에서 자바스크립트로 실행하므로 신뢰할 수 있는 스크립트를 사용하세요.
+
+아래 배열을 `steps.json`으로 저장하세요. 좌표는 왼쪽 위를 기준으로 한 CSS 픽셀이고 시간 단위는 밀리초입니다. 드래그 지점은 `[x,y,경과시간]` 순서이며 0부터 시작합니다. 조건이 참이 될 때까지 기본 5000밀리초 동안 확인합니다.
+
+```json
+[
+  {"action":"wait","until":"document.querySelector('button') !== null","timeout":3000},
+  {"action":"tap","x":120,"y":240},
+  {"action":"wait","ms":500},
+  {"action":"mark","name":"opened"},
+  {"action":"drag","points":[[120,480,0],[120,360,150],[120,240,300]]},
+  {"action":"hold","x":120,"y":240,"ms":600},
+  {"action":"key","key":"Enter"},
+  {"action":"still","name":"result"}
+]
+```
+
+```bash
+review-kit play ./index.html -o ./session --steps steps.json
+review-kit package ./request --play ./session
+```
+
+기본값은 `--size 390x844 --scale 3 --slow 4 --max-mb 45`입니다. scale은 기기 픽셀 비율이고 slow는 CPU 감속 배수입니다. `--no-touch-marks`로 영상의 터치 표시를 끌 수 있습니다. 스틸 이름에는 영문자, 숫자, 밑줄, 붙임표를 쓰고 중복을 피하세요.
+
+새 폴더의 `README.md`에서 표시한 시점과 `film.mp4`(무음, 초당 30장, 지정한 십진 MB 미만), `first-10s.mp4`, `stills/`를 확인하세요. `log.json`에는 탐색 시작부터 초 단위로 기록한 시각, 콘솔 메시지, 오류, 실패한 요청과 외부 요청의 번호, 전송 바이트 수, 첫 화면까지 걸린 시간이 들어갑니다. `MANIFEST.json`에는 파일 크기와 해시가 들어갑니다. 페이지 오류나 대기 시간 초과 시 종료 코드 1을 반환하고 폴더를 보존하며 안내문 맨 위에 이유를 적습니다. 공유 전에 화면에 보이는 내용을 확인하세요. 패키지는 전체 폴더를 `play/`에 복사합니다.
+
 ### series: 블랙박스 영상 묶음을 읽는 사람에게 넘기기
 
 블랙박스는 한 번의 주행을 짧은 파일 여러 개로 남깁니다. `series`는 이를 시간순으로 정리해, 사람이나 모델이 읽을 영상·스틸과 조각이 어떻게 이어지는지를 새 폴더에 만듭니다.
