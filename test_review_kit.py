@@ -649,6 +649,78 @@ class PlayTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 play.parse_steps(bad)
 
+    def recording(self, page="about:blank"):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        return play.Recording(mock.Mock(), Path(folder.name), page, lambda value: False)
+
+    def test_load_after_console_error(self):
+        rec = self.recording()
+
+        def command(method, **params):
+            if method == "Page.navigate":
+                rec.event("Runtime.consoleAPICalled", dict(type="error", args=[dict(type="string", value="bad")]))
+            return {"data": ""}
+
+        def load(deadline):
+            rec.event("Page.loadEventFired", {})
+            return {}
+
+        rec.client.call.side_effect = command
+        rec.client.pump.side_effect = load
+        rec.navigate("about:blank", (100, 200), 1, 1)
+        self.assertTrue(rec.loaded)
+        self.assertTrue(rec.log["errors"])
+
+    def test_picture_during_load(self):
+        rec = self.recording()
+        calls = []
+
+        def command(method, **params):
+            calls.append(method)
+            if method == "Page.navigate":
+                if "Page.startScreencast" in calls:
+                    rec.event("Page.screencastFrame", dict(sessionId=1, data="YWJj",
+                              metadata=dict(deviceWidth=100, deviceHeight=200)))
+                rec.event("Page.loadEventFired", {})
+            return {"data": ""}
+
+        rec.client.call.side_effect = command
+        rec.navigate("about:blank", (100, 200), 1, 1)
+        self.assertEqual(rec.frames[0][1].read_bytes(), b"abc")
+        self.assertIsNotNone(rec.log["first_picture"])
+
+    def test_socket_requests(self):
+        rec = self.recording("https://" + play.LOOPBACK)
+        for i, port in enumerate(("", ":9000")):
+            rec.event("Network.webSocketCreated", dict(requestId=str(i), url="wss://" + play.LOOPBACK + port))
+        rec.event("Network.webSocketFrameError", dict(requestId="1", errorMessage="closed"))
+        self.assertEqual(len(rec.log["outside"]), 1)
+        self.assertEqual(rec.log["failed"][0]["id"], rec.log["outside"][0]["id"])
+
+    def test_wait_during_navigation(self):
+        client = play.DevTools(mock.Mock())
+        client.pump = mock.Mock(side_effect=[
+            {"id": 1, "error": {"message": "Execution context was destroyed."}},
+            None, {"id": 2, "result": {"result": {"value": True}}},
+            {"id": 3, "error": {"message": "Invalid argument"}}])
+        rec = self.recording()
+        rec.client = client
+        step = dict(action="wait", until="true", timeout=500)
+        self.assertIsNone(rec.step(step))
+        with self.assertRaises(RuntimeError):
+            rec.step(step)
+
+    def test_key_codes(self):
+        rec = self.recording()
+        rec.step(dict(action="key", key="ArrowLeft"))
+        down, up = rec.client.call.call_args_list
+        self.assertEqual(down.kwargs["type"], "rawKeyDown")
+        self.assertEqual(down.kwargs["code"], "ArrowLeft")
+        self.assertEqual(up.kwargs["windowsVirtualKeyCode"], 37)
+        with self.assertRaises(ValueError):
+            play.parse_steps([dict(action="key", key="UnknownKey")])
+
     def test_websocket(self):
         # Fragmented text, ping, then a 64-bit continuation.
         stream = io.BytesIO(b'\x01\x01[\x89\x01?\x80\x7f' + struct.pack("!Q", 65538)
@@ -705,12 +777,40 @@ class BrowserPlayTests(unittest.TestCase):
         self.assertIsNotNone(started[0][0].poll())
         self.assertFalse(started[0][1].exists())
 
+    def test_startup_retry(self):
+        launch = subprocess.Popen
+        profiles = []
+
+        def start(command, **kwargs):
+            profiles.append(Path(next(arg.split("=", 1)[1] for arg in command
+                                      if arg.startswith("--user-data-dir="))))
+            if len(profiles) == 1:
+                return mock.Mock(poll=mock.Mock(return_value=1))
+            self.assertFalse(profiles[0].exists())
+            return launch(command, **kwargs)
+
+        with mock.patch.object(play.subprocess, "Popen", side_effect=start):
+            with play.browser(play.find_chrome()):
+                self.assertEqual(len(profiles), 2)
+        self.assertFalse(profiles[-1].exists())
+
+    def test_editing_key(self):
+        html = """<input value="abc"><script>
+        const field = document.querySelector('input');
+        field.focus();
+        field.setSelectionRange(3, 3);
+        </script>"""
+        steps = [{"action": "key", "key": "Backspace"},
+                 {"action": "wait", "until": "document.querySelector('input').value === 'ab'",
+                  "timeout": 500}]
+        self.assertEqual(self.record(html, steps), 0)
+
     def test_timeline(self):
         html = """<script>
         let moved = false, touched = false, keyed = false;
         addEventListener('touchstart', e => { touched = e.isTrusted });
         addEventListener('touchmove', e => { moved = e.touches[0].clientX > 90 });
-        addEventListener('keydown', e => { keyed = e.key === 'Enter' });
+        addEventListener('keydown', e => { keyed = e.key === 'Enter' && e.code === 'Enter' && e.keyCode === 13 });
         console.log(location.href);
         console.log('ready');
         </script>"""
@@ -779,9 +879,10 @@ class BrowserPlayTests(unittest.TestCase):
         self.assertTrue((self.out / "film.mp4").is_file())
 
     def test_timeout(self):
-        self.assertEqual(self.record("waiting", [{"action": "wait", "until": "false", "timeout": 100}],
+        self.assertEqual(self.record("<script>console.error('early')</script>",
+                                     [{"action": "wait", "until": "false", "timeout": 100}],
                                      "--no-touch-marks"), 1)
-        self.assertIn("timed out", (self.out / "README.md").read_text(encoding="utf-8"))
+        self.assertTrue((self.out / "README.md").read_text(encoding="utf-8").startswith("Failed: Step 1: Wait timed out"))
         self.assertTrue((self.out / "first-10s.mp4").is_file())
 
 

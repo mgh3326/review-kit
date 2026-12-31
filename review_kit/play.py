@@ -108,6 +108,10 @@ class WebSocket:
                     return json.loads(message)
 
 
+class ContextChanged(RuntimeError):
+    """A navigation removed the JavaScript context being queried."""
+
+
 class DevTools:
     def __init__(self, ws):
         self.ws = ws
@@ -141,56 +145,86 @@ class DevTools:
                 raise RuntimeError(f"Chrome timed out during {method}")
             if packet.get("id") == number:
                 if "error" in packet:
+                    message = packet["error"].get("message", "").lower()
+                    if method == "Runtime.evaluate" and any(part in message for part in (
+                            "execution context was destroyed", "cannot find context",
+                            "cannot find default execution context", "inspected target navigated")):
+                        raise ContextChanged("Page changed during evaluation")
                     raise RuntimeError(f"Chrome rejected {method}")
                 return packet["result"]
 
 
 @contextlib.contextmanager
 def browser(executable):
-    with tempfile.TemporaryDirectory() as profile:
-        command = [executable, "--headless", "--no-first-run", "--no-default-browser-check",
-                   "--disable-background-networking", "--disable-extensions", "--mute-audio",
-                   "--remote-debugging-port=0", "--user-data-dir=" + profile, "about:blank"]
-        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            active = Path(profile) / "DevToolsActivePort"
-            deadline = time.monotonic() + 15
-            while process.poll() is None and time.monotonic() < deadline:
-                if active.exists() and len(lines := active.read_text().splitlines()) >= 2:
-                    break
-                time.sleep(.05)
-            else:
-                raise RuntimeError("Chrome did not start. Check --chrome and headless support.")
-            port = int(lines[0])
-            with socket.create_connection((LOOPBACK, port), timeout=15) as sock:
-                ws = WebSocket(sock)
-                ws.upgrade(port, lines[1])
-                client = DevTools(ws)
-                try:
-                    pages = client.call("Target.getTargets")["targetInfos"]
-                    target = next((p for p in pages if p["type"] == "page"), None)
-                    if not target:
-                        raise RuntimeError("Chrome did not open a page")
-                    client.session = client.call("Target.attachToTarget",
-                                                 targetId=target["targetId"], flatten=True)["sessionId"]
-                    yield client
-                finally:
-                    client.session = None
-                    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                        client.send("Browser.close")
+    # Retry only before yielding a page. A script must never run twice.
+    for _ in range(2):
+        with tempfile.TemporaryDirectory() as profile:
+            command = [executable, "--headless", "--no-first-run", "--no-default-browser-check",
+                       "--disable-background-networking", "--disable-extensions", "--mute-audio",
+                       "--remote-debugging-port=0", "--user-data-dir=" + profile, "about:blank"]
+            process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                active = Path(profile) / "DevToolsActivePort"
+                deadline = time.monotonic() + 15
+                while process.poll() is None and time.monotonic() < deadline:
+                    if active.exists() and len(lines := active.read_text().splitlines()) >= 2:
+                        break
+                    time.sleep(.05)
+                else:
+                    continue
+                port = int(lines[0])
+                with socket.create_connection((LOOPBACK, port), timeout=15) as sock:
+                    ws = WebSocket(sock)
+                    ws.upgrade(port, lines[1])
+                    client = DevTools(ws)
+                    try:
+                        pages = client.call("Target.getTargets")["targetInfos"]
+                        target = next((p for p in pages if p["type"] == "page"), None)
+                        if not target:
+                            raise RuntimeError("Chrome did not open a page")
+                        client.session = client.call("Target.attachToTarget",
+                                                     targetId=target["targetId"], flatten=True)["sessionId"]
+                        yield client
+                        return
+                    finally:
+                        client.session = None
+                        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                            client.send("Browser.close")
+                            process.wait(timeout=3)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
                         process.wait(timeout=3)
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+    raise RuntimeError("Chrome did not start. Check --chrome and headless support.")
 
 
 def number(value):
     return type(value) in (float, int) and 0 <= value < math.inf
+
+
+# DOM key, physical code, virtual key number. Printable keys use a US layout.
+KEYS = {name: (name, value) for name, value in (
+    ("Backspace", 8), ("Tab", 9), ("Enter", 13), ("Escape", 27),
+    ("PageUp", 33), ("PageDown", 34), ("End", 35), ("Home", 36),
+    ("ArrowLeft", 37), ("ArrowUp", 38), ("ArrowRight", 39), ("ArrowDown", 40),
+    ("Insert", 45), ("Delete", 46))}
+KEYS[" "] = ("Space", 32)
+for char in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+    KEYS[char] = KEYS[char.lower()] = ("Key" + char, ord(char))
+for digit, shifted in zip("0123456789", ")!@#$%^&*("):
+    KEYS[digit] = KEYS[shifted] = ("Digit" + digit, ord(digit))
+for pair, code, number_id in ((";:", "Semicolon", 186), ("=+", "Equal", 187),
+                              (",<", "Comma", 188), ("-_", "Minus", 189),
+                              (".>", "Period", 190), ("/?", "Slash", 191),
+                              (chr(96) + "~", "Backquote", 192), ("[{", "BracketLeft", 219),
+                              ("\\|", "Backslash", 220), ("]}", "BracketRight", 221),
+                              ("'\"", "Quote", 222)):
+    for char in pair:
+        KEYS[char] = (code, number_id)
 
 
 def parse_steps(data):
@@ -236,7 +270,10 @@ def parse_steps(data):
         elif action in ("still", "mark", "key"):
             fields.add("key" if action == "key" else "name")
             name = step.get("key" if action == "key" else "name")
-            if not isinstance(name, str) or not name.strip():
+            if action == "key":
+                if not isinstance(name, str) or name not in KEYS:
+                    raise error
+            elif not isinstance(name, str) or not name.strip():
                 raise error
             if action == "still":
                 if re.fullmatch(r"(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])", name):
@@ -253,7 +290,8 @@ def parse_steps(data):
 
 def origin(url):
     parts = urlsplit(url)
-    return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+    scheme = {"ws": "http", "wss": "https"}.get(parts.scheme, parts.scheme)
+    return scheme, parts.hostname, parts.port or (443 if scheme == "https" else 80)
 
 
 class Recording:
@@ -266,6 +304,7 @@ class Recording:
         self.touches = []
         self.requests = {}
         self.request_count = 0
+        self.capturing = False
         self.loaded = False
         self.resized = False
         self.log = dict(console=[], errors=[], failed=[], outside=[], bytes_loaded=0,
@@ -287,12 +326,14 @@ class Recording:
         if method == "Page.screencastFrame":
             self.client.send("Page.screencastFrameAck", sessionId=params["sessionId"])
             meta = params["metadata"]
+            stamp = meta.get("timestamp", time.time()) - self.wall
+            if not self.capturing or stamp < 0:
+                return
             if (meta["deviceWidth"], meta["deviceHeight"]) != self.pixels:
                 if not self.resized:
                     self.resized = True
                     self.client.send("Emulation.setVisibleSize", width=self.pixels[0], height=self.pixels[1])
                 return
-            stamp = params["metadata"].get("timestamp", time.time()) - self.wall
             frame = self.work / f"source{len(self.frames)}.jpg"
             frame.write_bytes(base64.b64decode(params["data"]))
             self.frames.append((max(0, min(self.seconds(), stamp)), frame))
@@ -311,20 +352,22 @@ class Recording:
             details = params["exceptionDetails"]
             message = details.get("exception", {}).get("description", details["text"])
             log["errors"].append(dict(time=self.seconds(), message=self.clean(message.split("\n")[0])))
-        elif method == "Network.requestWillBeSent":
-            url = params["request"]["url"]
+        elif method in ("Network.requestWillBeSent", "Network.webSocketCreated"):
+            is_socket = method == "Network.webSocketCreated"
+            url = params["url"] if is_socket else params["request"]["url"]
             self.request_count += 1
-            req = dict(time=self.seconds(), id=self.request_count, type=params.get("type", "Other"))
+            kind = "WebSocket" if is_socket else params.get("type", "Other")
+            req = dict(time=self.seconds(), id=self.request_count, type=kind)
             self.requests[params["requestId"]] = req
             if urlsplit(url).scheme in ("http", "https", "ws", "wss") and origin(url) != self.site:
                 log["outside"].append(req)
         elif method == "Network.loadingFinished":
             log["bytes_loaded"] += int(params["encodedDataLength"])
-        elif method in ("Network.loadingFailed", "Network.responseReceived"):
+        elif method in ("Network.loadingFailed", "Network.responseReceived", "Network.webSocketFrameError"):
             status = params.get("response", {}).get("status")
             if status is None or status >= 400:
                 req = self.requests.get(params["requestId"], {})
-                reason = status or self.clean(params["errorText"])
+                reason = status or self.clean(params.get("errorMessage") or params.get("errorText", "Failed"))
                 log["failed"].append(dict(req, reason=reason))
         elif method == "Page.javascriptDialogOpening":
             self.client.send("Page.handleJavaScriptDialog", accept=False)
@@ -343,20 +386,28 @@ class Recording:
                deviceScaleFactor=scale, mobile=True)
         c.call("Emulation.setTouchEmulationEnabled", enabled=True)
         c.call("Emulation.setCPUThrottlingRate", rate=slow)
-        self.start = time.monotonic()
-        self.wall = time.time()
-        result = c.call("Page.navigate", url=page)
-        if "errorText" in result:
-            self.log["errors"].append(dict(time=self.seconds(), message="Navigation failed"))
-        deadline = self.start + 30
-        while not self.loaded and not self.log["errors"]:
-            if self.client.pump(deadline) is None:
-                self.log["errors"].append(dict(time=self.seconds(), message="Page load timed out"))
-                break
         c.call("Page.startScreencast", format="jpeg", quality=88,
                maxWidth=width * scale, maxHeight=height * scale)
-        # A static document may never repaint after the initial window resize.
-        self.picture()
+        # Ignore the initial blank target and measure from the navigation.
+        self.loaded = False
+        self.start = time.monotonic()
+        self.wall = time.time()
+        self.capturing = True
+        result = c.call("Page.navigate", url=page)
+        if "errorText" in result:
+            self.fail("Navigation failed")
+        else:
+            deadline = self.start + 30
+            while not self.loaded:
+                if self.client.pump(deadline) is None:
+                    self.fail("Page load timed out")
+                    break
+        if not self.frames:
+            self.picture()
+
+    def fail(self, message):
+        self.log["failure"] = message
+        self.log["errors"].append(dict(time=self.seconds(), message=message))
 
     def picture(self):
         stamp = self.seconds()
@@ -392,6 +443,9 @@ class Recording:
                 try:
                     value = self.client.call("Runtime.evaluate", expression="Boolean(\n" +
                                              step["until"] + "\n)", timeout=remaining)
+                except ContextChanged:
+                    self.wait(min(deadline, time.monotonic() + .05))
+                    continue
                 except RuntimeError:
                     if time.monotonic() >= deadline:
                         break
@@ -407,8 +461,10 @@ class Recording:
         elif action == "key":
             key = step["key"]
             text = key if len(key) == 1 else ("\r" if key == "Enter" else "")
-            for kind in ("keyDown", "keyUp"):
-                self.client.call("Input.dispatchKeyEvent", type=kind, key=key,
+            code, vk = KEYS[key]
+            for kind in ("keyDown" if text else "rawKeyDown", "keyUp"):
+                self.client.call("Input.dispatchKeyEvent", type=kind, key=key, code=code,
+                                 windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk,
                                  text=text if kind == "keyDown" else "")
         elif action == "still":
             name = self.clean(step["name"])
@@ -429,7 +485,7 @@ class Recording:
         for index, step in enumerate(steps, 1):
             reason = self.step(step)
             if reason:
-                self.log["errors"].append(dict(time=self.seconds(), message=f"Step {index}: {reason}"))
+                self.fail(f"Step {index}: {reason}")
                 break
         # A final mark is the cut point. Its screenshot can arrive several
         # ticks later, but the mark and the image refer to the request time.
@@ -512,7 +568,7 @@ def publish(folder, log, settings, steps_digest):
     series.write_json(folder / "log.json", log)
     lines = []
     if log["errors"]:
-        lines.extend(["Failed: " + log["errors"][0]["message"], ""])
+        lines.extend(["Failed: " + log.get("failure", log["errors"][0]["message"]), ""])
     lines.extend(["# Page review", "", "Watch [film.mp4](film.mp4) or [the first ten seconds](first-10s.mp4).",
                   "See [log.json](log.json) for page diagnostics and times in seconds.", ""])
     for mark in log["marks"]:
@@ -573,7 +629,7 @@ def main_from_args(args):
         with browser(executable) as client:
             recording = Recording(client, work, page, private)
             recording.navigate(page, size, args.scale, args.slow)
-            recording.run(steps)
+            recording.run([] if recording.log.get("failure") else steps)
         encode(recording, args.scale, args.max_mb, not args.no_touch_marks)
         shutil.rmtree(work)
         settings = dict(size=args.size, scale=args.scale, slow=args.slow, fps=30,
