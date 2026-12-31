@@ -100,12 +100,15 @@ def _parser():
 
     _site_parser(commands)
 
-    from . import series
+    from . import play, series
+    play.add_arguments(commands.add_parser(
+        "play", help="record a scripted phone session on a web page"))
     series.add_arguments(commands.add_parser(
         "series", help="order recorder films, split them and make stills for a reader"))
 
     package = commands.add_parser("package", help="assemble videos, stills and a review request")
     package.add_argument("output", type=Path)
+    package.add_argument("--play", type=Path, help="copy a complete play folder into play/")
     package.add_argument("--video", action="append", default=[], type=Path,
                          help="video input; repeat for multiple videos")
     package.add_argument("--still", action="append", default=[], type=Path,
@@ -319,7 +322,7 @@ def _retention_limits(config, high_override=None, low_override=None):
 def _run_package(args):
     from .package import assemble_package
     output = assemble_package(args.output, args.video, args.still, args.max_mb,
-                              args.title, args.context, args.check)
+                              args.title, args.context, args.check, play=args.play)
     print("Package ready: %s" % output)
 
 
@@ -398,6 +401,9 @@ def main(argv=None):
             return _run_board_command(args)
         if args.command == "site":
             return _run_site(args)
+        if args.command == "play":
+            from . import play
+            return play.main_from_args(args)
         if args.command == "series":
             from . import series
             return series.main_from_args(args)

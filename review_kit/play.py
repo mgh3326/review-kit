@@ -16,6 +16,12 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
+import prep_video
+from . import __version__, series
+
+
+LOOPBACK = socket.inet_ntoa(struct.pack("!I", socket.INADDR_LOOPBACK))
+
 
 def find_chrome(explicit=None):
     selected = explicit or os.environ.get("CHROME")
@@ -49,7 +55,7 @@ class WebSocket:
 
     def upgrade(self, port, path):
         key = base64.b64encode(os.urandom(16)).decode()
-        request = (f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        request = (f"GET {path} HTTP/1.1\r\nHost: {LOOPBACK}:{port}\r\n"
                    f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
                    "Sec-WebSocket-Version: 13\r\n\r\n")
         self.sock.sendall(request.encode())
@@ -156,7 +162,7 @@ def browser(executable):
             else:
                 raise RuntimeError("Chrome did not start. Check --chrome and headless support.")
             port = int(lines[0])
-            with socket.create_connection(("127.0.0.1", port), timeout=15) as sock:
+            with socket.create_connection((LOOPBACK, port), timeout=15) as sock:
                 ws = WebSocket(sock)
                 ws.upgrade(port, lines[1])
                 client = DevTools(ws)
@@ -207,8 +213,12 @@ def parse_steps(data):
             fields.add("ms")
             if not number(step.get("ms")):
                 raise error
-        elif action == "tap":
+        elif action in ("tap", "hold"):
             fields.update(("x", "y"))
+            if action == "hold":
+                fields.add("ms")
+                if not number(step.get("ms")):
+                    raise error
             if not all(number(step.get(k)) for k in ("x", "y")):
                 raise error
         elif action == "drag":
@@ -229,6 +239,8 @@ def parse_steps(data):
             if not isinstance(name, str) or not name.strip():
                 raise error
             if action == "still":
+                if re.fullmatch(r"(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])", name):
+                    raise error
                 if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", name) or name.lower() in stills:
                     raise error
                 stills.add(name.lower())
@@ -237,3 +249,341 @@ def parse_steps(data):
         if step.keys() - fields:
             raise error
     return data
+
+
+def origin(url):
+    parts = urlsplit(url)
+    return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+
+
+class Recording:
+    def __init__(self, client, work, page, private):
+        self.client = client
+        self.work = work
+        self.site = origin(page)
+        self.private = private
+        self.frames = []
+        self.touches = []
+        self.requests = {}
+        self.request_count = 0
+        self.loaded = False
+        self.resized = False
+        self.log = dict(console=[], errors=[], failed=[], outside=[], bytes_loaded=0,
+                        marks=[], stills=[], touches=[], first_picture=None)
+        self.start = time.monotonic()
+        self.wall = time.time()
+        client.event = self.event
+
+    def seconds(self):
+        return round(time.monotonic() - self.start, 6)
+
+    def clean(self, value):
+        if self.private(value) or re.search(r"[/\\]|\b[\w.-]+://|(?:^|\s)\w+@\S+", value):
+            return "[redacted]"
+        return value
+
+    def event(self, method, params):
+        log = self.log
+        if method == "Page.screencastFrame":
+            self.client.send("Page.screencastFrameAck", sessionId=params["sessionId"])
+            meta = params["metadata"]
+            if (meta["deviceWidth"], meta["deviceHeight"]) != self.pixels:
+                if not self.resized:
+                    self.resized = True
+                    self.client.send("Emulation.setVisibleSize", width=self.pixels[0], height=self.pixels[1])
+                return
+            stamp = params["metadata"].get("timestamp", time.time()) - self.wall
+            frame = self.work / f"source{len(self.frames)}.jpg"
+            frame.write_bytes(base64.b64decode(params["data"]))
+            self.frames.append((max(0, min(self.seconds(), stamp)), frame))
+            if log["first_picture"] is None:
+                log["first_picture"] = self.seconds()
+        elif method == "Page.loadEventFired":
+            self.loaded = True
+        elif method == "Runtime.consoleAPICalled":
+            values = [str(arg.get("value", arg.get("description", arg["type"])))
+                      for arg in params["args"]]
+            entry = dict(time=self.seconds(), level=params["type"], message=self.clean(" ".join(values)))
+            log["console"].append(entry)
+            if entry["level"] == "error":
+                log["errors"].append(entry)
+        elif method == "Runtime.exceptionThrown":
+            details = params["exceptionDetails"]
+            message = details.get("exception", {}).get("description", details["text"])
+            log["errors"].append(dict(time=self.seconds(), message=self.clean(message.split("\n")[0])))
+        elif method == "Network.requestWillBeSent":
+            url = params["request"]["url"]
+            self.request_count += 1
+            req = dict(time=self.seconds(), id=self.request_count, type=params.get("type", "Other"))
+            self.requests[params["requestId"]] = req
+            if urlsplit(url).scheme in ("http", "https", "ws", "wss") and origin(url) != self.site:
+                log["outside"].append(req)
+        elif method == "Network.loadingFinished":
+            log["bytes_loaded"] += int(params["encodedDataLength"])
+        elif method in ("Network.loadingFailed", "Network.responseReceived"):
+            status = params.get("response", {}).get("status")
+            if status is None or status >= 400:
+                req = self.requests.get(params["requestId"], {})
+                reason = status or self.clean(params["errorText"])
+                log["failed"].append(dict(req, reason=reason))
+        elif method == "Page.javascriptDialogOpening":
+            self.client.send("Page.handleJavaScriptDialog", accept=False)
+
+    def wait(self, deadline):
+        while self.client.pump(deadline) is not None:
+            pass
+
+    def navigate(self, page, size, scale, slow):
+        width, height = size
+        self.pixels = width * scale, height * scale
+        c = self.client
+        for domain in ("Page", "Network", "Runtime"):
+            c.call(domain + ".enable")
+        c.call("Emulation.setDeviceMetricsOverride", width=width, height=height,
+               deviceScaleFactor=scale, mobile=True)
+        c.call("Emulation.setTouchEmulationEnabled", enabled=True)
+        c.call("Emulation.setCPUThrottlingRate", rate=slow)
+        self.start = time.monotonic()
+        self.wall = time.time()
+        result = c.call("Page.navigate", url=page)
+        if "errorText" in result:
+            self.log["errors"].append(dict(time=self.seconds(), message="Navigation failed"))
+        deadline = self.start + 30
+        while not self.loaded and not self.log["errors"]:
+            if self.client.pump(deadline) is None:
+                self.log["errors"].append(dict(time=self.seconds(), message="Page load timed out"))
+                break
+        c.call("Page.startScreencast", format="jpeg", quality=88,
+               maxWidth=width * scale, maxHeight=height * scale)
+        # A static document may never repaint after the initial window resize.
+        self.picture()
+
+    def picture(self):
+        stamp = self.seconds()
+        shot = self.client.call("Page.captureScreenshot", format="jpeg", quality=88)
+        frame = self.work / f"picture{len(self.frames)}.jpg"
+        frame.write_bytes(base64.b64decode(shot["data"]))
+        self.frames.append((stamp, frame))
+        if self.log["first_picture"] is None:
+            self.log["first_picture"] = self.seconds()
+
+    def touch(self, points, hold=80):
+        start = time.monotonic()
+        for index, (x, y, ms) in enumerate(points):
+            self.wait(start + ms / 1000)
+            self.touches.append((self.seconds(), x, y))
+            self.client.call("Input.dispatchTouchEvent", type="touchMove" if index else "touchStart",
+                             touchPoints=[dict(x=x, y=y, id=1, radiusX=3, radiusY=3, force=1)])
+        if len(points) == 1:
+            self.wait(start + hold / 1000)
+        self.client.call("Input.dispatchTouchEvent", type="touchEnd", touchPoints=[])
+        self.touches.append((self.seconds(), None, None))
+
+    def step(self, step):
+        action = step["action"]
+        if action in ("tap", "hold"):
+            self.touch([(step["x"], step["y"], 0)], step.get("ms", 80))
+        elif action == "drag":
+            self.touch(step["points"])
+        elif action == "wait" and "until" in step:
+            deadline = time.monotonic() + step.get("timeout", 5000) / 1000
+            while time.monotonic() < deadline:
+                remaining = max(1, int((deadline - time.monotonic()) * 1000))
+                try:
+                    value = self.client.call("Runtime.evaluate", expression="Boolean(\n" +
+                                             step["until"] + "\n)", timeout=remaining)
+                except RuntimeError:
+                    if time.monotonic() >= deadline:
+                        break
+                    raise
+                if "exceptionDetails" in value:
+                    return "Wait expression threw an error"
+                if value["result"].get("value") is True:
+                    return
+                self.wait(min(deadline, time.monotonic() + .05))
+            return "Wait timed out"
+        elif action == "wait":
+            self.wait(time.monotonic() + step["ms"] / 1000)
+        elif action == "key":
+            key = step["key"]
+            text = key if len(key) == 1 else ("\r" if key == "Enter" else "")
+            for kind in ("keyDown", "keyUp"):
+                self.client.call("Input.dispatchKeyEvent", type=kind, key=key,
+                                 text=text if kind == "keyDown" else "")
+        elif action == "still":
+            name = self.clean(step["name"])
+            if name == "[redacted]":
+                name = "still-" + str(len(self.log["stills"]) + 1)
+            path = self.work.parent / "stills" / (name + ".png")
+            if path.exists():
+                raise ValueError("Duplicate still name after redaction")
+            shot = self.client.call("Page.captureScreenshot", format="png")
+            path.write_bytes(base64.b64decode(shot["data"]))
+            self.log["stills"].append(dict(time=self.seconds(), name=path.name))
+        elif action == "mark":
+            self.log["marks"].append(dict(time=self.seconds(), name=self.clean(step["name"])))
+            self.picture()
+
+    def run(self, steps):
+        reason = None
+        for index, step in enumerate(steps, 1):
+            reason = self.step(step)
+            if reason:
+                self.log["errors"].append(dict(time=self.seconds(), message=f"Step {index}: {reason}"))
+                break
+        # A final mark is the cut point. Its screenshot can arrive several
+        # ticks later, but the mark and the image refer to the request time.
+        if steps and steps[-1]["action"] == "mark" and not reason:
+            end = self.log["marks"][-1]["time"] + 1 / 30
+        else:
+            self.wait(time.monotonic() + .1)
+            end = self.seconds()
+        self.log["touches"] = self.touches
+        self.log["duration"] = math.ceil(end * 30) / 30
+        self.client.call("Page.stopScreencast")
+
+
+def touch_filter(work, touches, scale):
+    # Composite a single transparent disc on the encoder side. sendcmd changes
+    # the overlay position in film time, independent of page repaints.
+    radius = scale * 13
+    disc = bytearray()
+    for y in range(-radius, radius):
+        for x in range(-radius, radius):
+            distance = math.hypot(x, y)
+            if distance >= radius:
+                disc.extend((0, 0, 0, 0))
+            elif distance >= radius - scale * 2:
+                disc.extend((255, 255, 255, 245))
+            else:
+                disc.extend((0, 95, 230, 40))
+    (work / "disc.rgba").write_bytes(disc)
+    commands = []
+    for t, x, y in touches:
+        left, top = (-10000, -10000) if x is None else (round(x * scale), round(y * scale))
+        commands.append(f"{t:.6f} overlay x {left - radius}, overlay y {top - radius};")
+    (work / "touch.txt").write_text("\n".join(commands), encoding="ascii")
+    return ["-f", "rawvideo", "-pixel_format", "rgba", "-video_size", f"{2*radius}x{2*radius}",
+            "-i", "disc.rgba", "-filter_complex",
+            "[0:v]sendcmd=f=touch.txt[screen];[screen][1:v]overlay=x=-10000:y=-10000"]
+
+
+def encode(recording, scale, max_mb, show):
+    work = recording.work
+    film = work.parent / "film.mp4"
+    frames = sorted(recording.frames)
+    duration = recording.log["duration"]
+    # Chrome sends changes only. Sample the last visible picture on each tick.
+    index = 0
+    for tick in range(round(duration * 30)):
+        while index + 1 < len(frames) and frames[index + 1][0] <= tick / 30:
+            index += 1
+        dest = work / f"tick{tick:08d}.jpg"
+        try:
+            os.link(frames[index][1], dest)
+        except OSError:
+            shutil.copyfile(frames[index][1], dest)
+    command = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
+    inputs = ["-framerate", "30", "-i", "tick%08d.jpg"]
+    if show and recording.touches:
+        inputs += touch_filter(work, recording.touches, scale)
+    limit = int(max_mb * 1_000_000)
+    bitrate = int(limit * 7.2 / duration)
+    for attempt in range(5):
+        if bitrate < 1000:
+            break
+        options = ["-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+                   "-crf", "20", "-maxrate", str(bitrate), "-bufsize", str(bitrate // 2),
+                   "-movflags", "+faststart"]
+        try:
+            subprocess.run(command + inputs + options + [film], cwd=work, check=True, timeout=600)
+            if film.stat().st_size < limit:
+                subprocess.run(command + ["-i", film, "-t", "10", "-c", "copy", "-movflags",
+                                          "+faststart", work.parent / "first-10s.mp4"],
+                               check=True, timeout=60)
+                return
+        except subprocess.SubprocessError:
+            raise RuntimeError("Could not encode play video with FFmpeg") from None
+        bitrate = int(bitrate * limit / film.stat().st_size * .85)
+    raise ValueError("Film cannot fit under --max-mb. Increase the limit or shorten the play.")
+
+
+def publish(folder, log, settings, steps_digest):
+    series.write_json(folder / "log.json", log)
+    lines = []
+    if log["errors"]:
+        lines.extend(["Failed: " + log["errors"][0]["message"], ""])
+    lines.extend(["# Page review", "", "Watch [film.mp4](film.mp4) or [the first ten seconds](first-10s.mp4).",
+                  "See [log.json](log.json) for page diagnostics and times in seconds.", ""])
+    for mark in log["marks"]:
+        lines.append("- %.3f s — %s" % (mark["time"], mark["name"]))
+    for still in log["stills"]:
+        lines.append("- %.3f s — [picture](stills/%s)" % (still["time"], still["name"]))
+    series.write_text(folder / "README.md", "\n".join(lines) + "\n")
+    files = [dict(relative_path=p.relative_to(folder).as_posix(), bytes=p.stat().st_size,
+                  sha256=prep_video.sha256(p)) for p in sorted(folder.rglob("*")) if p.is_file()]
+    version = subprocess.check_output(["ffmpeg", "-version"], timeout=10).split()[2]
+    tool = dict(name="review-kit", version=__version__, ffmpeg=version.decode("ascii", "replace"))
+    series.write_json(folder / "MANIFEST.json", {
+        "schema": "review-kit-play/1", "tool": tool, "settings": settings,
+        "sources": [{"id": "steps", "name": "steps.json", "sha256": steps_digest}],
+        "films": ["film.mp4", "first-10s.mp4"], "stills": log["stills"], "files": files})
+
+
+def add_arguments(parser):
+    parser.add_argument("page", help="local HTML file or HTTP(S) URL")
+    parser.add_argument("-o", "--output", required=True, type=Path, help="new folder")
+    parser.add_argument("--steps", type=Path, required=True, help="JSON array of actions")
+    parser.add_argument("--size", default="390x844", help="viewport in CSS pixels (390x844)")
+    parser.add_argument("--scale", type=int, default=3, help="device pixel ratio (3)")
+    parser.add_argument("--slow", type=float, default=4, help="CPU slowdown factor (4)")
+    parser.add_argument("--max-mb", type=float, default=45, help="decimal film size limit (45)")
+    parser.add_argument("--chrome", help="Chrome or Chromium executable (or set CHROME)")
+    parser.add_argument("--no-touch-marks", action="store_true", help="hide the touch ring")
+
+
+def main_from_args(args):
+    executable = find_chrome(args.chrome)
+    if not shutil.which("ffmpeg"):
+        raise ValueError("play requires FFmpeg on PATH")
+    if not re.fullmatch(r"[1-9][0-9]{0,4}x[1-9][0-9]{0,4}", args.size):
+        raise ValueError("--size must be WIDTHxHEIGHT")
+    size = tuple(map(int, args.size.split("x")))
+    if not 1 <= args.scale <= 8 or any(n * args.scale > 8192 or n * args.scale % 2 for n in size):
+        raise ValueError("Use --scale 1 to 8 and even scaled dimensions up to 8192")
+    if not 1 <= args.slow < math.inf or not 0 < args.max_mb < math.inf:
+        raise ValueError("Use finite --slow >= 1 and --max-mb > 0")
+    page = args.page
+    if not page.lower().startswith(("http://", "https://")):
+        path = Path(page).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError("Expected an existing HTML file or HTTP(S) URL")
+        page = path.as_uri()
+    raw = args.steps.read_bytes()
+    steps = parse_steps(json.loads(raw))
+    out = args.output.expanduser().absolute()
+    if out.exists() or out.is_symlink() or not out.parent.is_dir():
+        raise ValueError("Choose a new folder under an existing directory")
+    private = series.private_matcher()
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".play-") as temp:
+        folder = Path(temp)
+        work = folder / ".work"
+        work.mkdir()
+        (folder / "stills").mkdir()
+        with browser(executable) as client:
+            recording = Recording(client, work, page, private)
+            recording.navigate(page, size, args.scale, args.slow)
+            recording.run(steps)
+        encode(recording, args.scale, args.max_mb, not args.no_touch_marks)
+        shutil.rmtree(work)
+        settings = dict(size=args.size, scale=args.scale, slow=args.slow, fps=30,
+                        max_mb=args.max_mb, touch_marks=not args.no_touch_marks)
+        publish(folder, recording.log, settings, hashlib.sha256(raw).hexdigest())
+        if out.exists() or out.is_symlink():
+            raise ValueError("Output folder appeared during play")
+        folder.rename(out)
+    if recording.log["errors"]:
+        print("Play failed. See README.md for the reason.")
+        return 1
+    print("Play complete.")
+    return 0

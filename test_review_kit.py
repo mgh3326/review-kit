@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler
 import io
 import json
 import os
+import subprocess
 from pathlib import Path
 import shutil
 import struct
@@ -665,6 +666,123 @@ class PlayTests(unittest.TestCase):
         self.assertEqual(bytes(a ^ b for a, b in zip(frame[4:8], frame[8:12])), b"aaaa")
         with self.assertRaises(RuntimeError):
             ws.receive()
+
+
+class BrowserPlayTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            play.find_chrome()
+        except ValueError as exc:
+            self.skipTest(str(exc))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.page = self.root / "fixture.html"
+        self.out = self.root / "out"
+        self.script = self.root / "steps.json"
+
+    def record(self, html, steps, *flags):
+        self.page.write_text('<meta name="viewport" content="width=device-width">' +
+                             '<body style="margin:0;touch-action:none">' + html, encoding="utf-8")
+        self.script.write_text(json.dumps(steps), encoding="utf-8")
+        return cli.main(["play", str(self.page), "-o", str(self.out), "--steps", str(self.script),
+                         "--size", "240x400", "--scale", "1", "--slow", "1", *flags])
+
+    def test_interrupt_removes_browser_and_profile(self):
+        launch = subprocess.Popen
+        started = []
+
+        def remember(command, **kwargs):
+            process = launch(command, **kwargs)
+            started.append((process, Path(next(arg.split("=", 1)[1] for arg in command
+                                               if arg.startswith("--user-data-dir=")))))
+            return process
+
+        with mock.patch.object(play.subprocess, "Popen", side_effect=remember):
+            with self.assertRaises(KeyboardInterrupt), play.browser(play.find_chrome()):
+                self.assertTrue(started[0][1].is_dir())
+                raise KeyboardInterrupt
+        self.assertIsNotNone(started[0][0].poll())
+        self.assertFalse(started[0][1].exists())
+
+    def test_timeline(self):
+        html = """<script>
+        let moved = false, touched = false, keyed = false;
+        addEventListener('touchstart', e => { touched = e.isTrusted });
+        addEventListener('touchmove', e => { moved = e.touches[0].clientX > 90 });
+        addEventListener('keydown', e => { keyed = e.key === 'Enter' });
+        console.log(location.href);
+        console.log('ready');
+        </script>"""
+        steps = [{"action": "tap", "x": 50, "y": 80},
+                 {"action": "wait", "until": "touched"},
+                 {"action": "hold", "x": 30, "y": 70, "ms": 125},
+                 {"action": "drag", "points": [[20, 70, 0], [70, 70, 90], [125, 80, 200]]},
+                 {"action": "key", "key": "Enter"},
+                 {"action": "wait", "until": "moved && keyed", "timeout": 1200},
+                 {"action": "wait", "ms": 200},
+                 {"action": "wait", "until": "(document.body.style.background='black', true)"},
+                 {"action": "mark", "name": "flash"},
+                 {"action": "wait", "ms": 180},
+                 {"action": "still", "name": "dark"},
+                 {"action": "wait", "until": "(document.body.style.background='white', true)"},
+                 {"action": "mark", "name": "end"}]
+        self.assertEqual(self.record(html, steps, "--max-mb", "0.5"), 0)
+        log = json.loads((self.out / "log.json").read_text())
+        self.assertIn("ready", [m["message"] for m in log["console"]])
+        self.assertIsNotNone(log["first_picture"])
+        self.assertGreater(log["bytes_loaded"], 0)
+        self.assertTrue((self.out / "stills/dark.png").is_file())
+        film = self.out / "film.mp4"
+        self.assertLess(film.stat().st_size, 500000)
+        info = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "stream=width,height,avg_frame_rate,duration",
+            "-of", "json", film]))["streams"][0]
+        self.assertEqual((info["width"], info["height"], info["avg_frame_rate"]), (240, 400, "30/1"))
+        self.assertAlmostEqual(float(info["duration"]), log["duration"], delta=.04)
+        self.assertAlmostEqual(float(info["duration"]), log["marks"][-1]["time"], delta=.1)
+        ring = subprocess.check_output(["ffmpeg", "-v", "error", "-i", film, "-vf",
+                                        "crop=8:8:46:76,scale=1:1,format=gray", "-f", "rawvideo", "-"])
+        tap = round(log["touches"][0][0] * 30)
+        self.assertLess(min(ring[tap:tap+4]), 240)
+        pixels = subprocess.check_output(["ffmpeg", "-v", "error", "-i", film, "-vf",
+                                          "scale=1:1,format=gray", "-f", "rawvideo", "-"])
+        flash = next(i for i, value in enumerate(pixels) if value < 70)
+        self.assertAlmostEqual(flash / 30, log["marks"][0]["time"], delta=.1)
+        manifest = json.loads((self.out / "MANIFEST.json").read_text())
+        for item in manifest["files"]:
+            data = (self.out / item["relative_path"]).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), item["sha256"])
+            self.assertNotIn(str(self.root).encode(), data)
+        package = self.root / "package"
+        self.assertEqual(cli.main(["package", str(package), "--play", str(self.out)]), 0)
+        for path in self.out.rglob("*"):
+            if path.is_file():
+                self.assertEqual(path.read_bytes(), (package / "play" / path.relative_to(self.out)).read_bytes())
+
+    def test_error_and_requests(self):
+        # A missing local image fails. A second request crosses the file
+        # origin but stays on the loopback interface and is cancelled locally.
+        html = """<img src="missing.png"><script>
+        const controller = new AbortController();
+        fetch('http://%s:1/missing', {signal:controller.signal}).catch(() => {});
+        setTimeout(() => controller.abort(), 40);
+        console.error('fixture failed');
+        throw Error('fixture exception');
+        </script>""" % play.LOOPBACK
+        self.assertEqual(self.record(html, [{"action": "wait", "ms": 500}]), 1)
+        log = json.loads((self.out / "log.json").read_text())
+        self.assertTrue(log["outside"])
+        self.assertTrue(log["failed"])
+        self.assertTrue(any("fixture exception" in e["message"] for e in log["errors"]))
+        self.assertIn("fixture failed", (self.out / "README.md").read_text(encoding="utf-8"))
+        self.assertTrue((self.out / "film.mp4").is_file())
+
+    def test_timeout(self):
+        self.assertEqual(self.record("waiting", [{"action": "wait", "until": "false", "timeout": 100}],
+                                     "--no-touch-marks"), 1)
+        self.assertIn("timed out", (self.out / "README.md").read_text(encoding="utf-8"))
+        self.assertTrue((self.out / "first-10s.mp4").is_file())
 
 
 class PackageTests(unittest.TestCase):
