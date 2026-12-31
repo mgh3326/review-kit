@@ -100,7 +100,9 @@ def _parser():
 
     _site_parser(commands)
 
-    from . import series
+    from . import package, series
+    package.add_round_arguments(commands.add_parser(
+        "round", help="collect findings and prepare a second review"))
     series.add_arguments(commands.add_parser(
         "series", help="order recorder films, split them and make stills for a reader"))
 
@@ -389,6 +391,9 @@ def main(argv=None):
             return _run_share_gc(args)
         if args.command == "import-ledger":
             return _run_import_ledger(args)
+        if args.command == "round":
+            from .package import run_round
+            return run_round(args)
         if args.command == "package":
             _run_package(args)
             return 0

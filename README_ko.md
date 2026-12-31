@@ -52,6 +52,25 @@ review-kit series ./recorder-files -o ./reader --join --still 20010101-000100.mp
 
 `prep_video.py`는 `--relative-paths`를 주지 않으면 그대로입니다. 주면 manifest와 README에 절대 경로·사용자·호스트 이름(과 원본 태그)을 쓰지 않습니다.
 
+### round: 의견을 모으고 수정 결과를 다시 보여 주기
+
+사진이나 영상으로 검토를 시작하세요. 검토자에게는 각자 받을 `request-이름.md`와 `material/` 폴더를 건네고, 진행자는 `round.json`을 보관하세요. 배경 설명 없이 첫인상을 물을 때는 `blind`를 고르세요. 움직임은 `motion`, 화면은 `picture`, 소리는 `sound`, 규칙은 `rules`, 두 버전의 차이는 `compare`, 계속하고 싶은지는 `again`으로 물어볼 수 있습니다.
+
+```bash
+review-kit round new review --lang ko --title "첫 화면" --context "바뀐 메뉴를 살펴봐 주세요" \
+  --material menu.png --reviewer A:blind B:picture
+review-kit round add review --reviewer A a.md
+review-kit round add review --reviewer B b.md
+review-kit round same review 1 2
+review-kit round set review 1 fix --note "글자를 더 진하게 표시" --after updated.png
+review-kit round sheet review
+review-kit round again review
+review-kit round status review
+review-kit round summary review
+```
+
+요청서의 표에 `| menu.png | 글자가 흐림 | 큼 | 글자를 더 진하게 | 확인 |`처럼 한 줄씩 적으세요. 위치는 사진 이름이나 영상 한 편의 재생 시간(예: `00:12`)으로 표시하세요. 답변은 그대로 보관하고 읽지 못한 줄은 따로 보여 줍니다. 같은 문제로 묶으면 한 번에 처리할 수 있습니다. 미루거나(`later`) 고치지 않을 때는(`no`) 이유를 적어 주세요. `sheet`를 실행하면 문제 번호와 함께 수정 전후 사진을 나란히 보여 주는 파일이 생깁니다. 이때만 FFmpeg가 필요합니다. 각 검토자에게 `again-이름.md`와 거기에 나온 사진을 건네세요. 진행을 막거나 큰 문제에 아직 결정을 내리지 않았거나 고친 뒤 사진이 빠졌으면 `status`가 1을, 모두 처리했으면 0을 반환합니다. `summary`는 터미널에 요약을 보여 줍니다. 공개해도 되는 파일 이름과 별칭을 쓰세요. 글에 나온 로컬 경로와 컴퓨터 정보는 가리며, 사진과 영상은 원본 그대로 복사합니다.
+
 ### 프로필과 저장소 설정
 
 프로필은 `~/.config/review-kit/<프로필>.env`의 `KEY=VALUE` 형식 파일입니다. `review-kit --profile <프로필> ...` 또는 `REVIEW_KIT_PROFILE`로 선택합니다. 환경 변수로 값과 자격 증명을 지정할 수도 있습니다. `SUPABASE_ENV_FILE`과 `S3_ENV_FILE`은 기존 별도 env 파일을 읽으며 셸 명령을 실행하지 않습니다. 우선순위는 가져온 파일 < 프로필 < 프로세스 환경 변수입니다.
