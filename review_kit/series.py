@@ -359,7 +359,7 @@ def load_sources(tools, paths, expression):
 
 # -- Tags and position tracks ----------------------------------------------
 
-def private_matcher():
+def private_matcher(*, min_length=3):
     """Return a test for text that names a local path, this account or this machine."""
     patterns = [prep.ABSOLUTE_PATH.pattern, r"^\s*/[^\s/]+/"]
     home = str(Path.home())
@@ -371,7 +371,7 @@ def private_matcher():
     host = socket.gethostname()
     words += [host, host.split(".")[0]]
     patterns += [r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(word)
-                 for word in words if len(word) >= 3]
+                 for word in words if len(word) >= min_length]
     expression = re.compile("|".join(patterns), re.IGNORECASE)
     return lambda text: bool(expression.search(text))
 
