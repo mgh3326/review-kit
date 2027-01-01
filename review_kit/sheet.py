@@ -29,6 +29,9 @@ MEGABYTE = 1_000_000
 QUALITIES = (3, 5, 8, 12, 16)
 # A cover box applies to the pictures this close to its time.
 BOX_REACH = 0.5
+# Seeking in these containers lands between key frames: start early and decode up to the moment.
+COARSE_FORMATS = ("mpeg", "mpegts")
+SEEK_MARGIN = 15.0
 README_FIRST_LINE = "# Picture sheets"
 
 # Page measures in points (A4 upright); pictures and text are made at DOTS pixels per point.
@@ -218,7 +221,10 @@ def evenly(items, count):
 # -- FFmpeg ------------------------------------------------------------------
 
 def probe_film(tools, path):
-    """Length, frame length and the video's start behind the container's, in seconds."""
+    """The film's times on its playback clock, which the container starts at zero.
+
+    "end" is where the picture stops, "length" where the film does (sound may run longer).
+    """
     try:
         metadata = prep.probe(path, tools.ffprobe, tools.timeout)
     except prep.PrepError as exc:
@@ -228,10 +234,6 @@ def probe_film(tools, path):
     if not videos:
         raise SheetError("No video stream")
     video, whole = videos[0], metadata.get("format", {})
-    duration = (prep.positive_number(video.get("duration"))
-                or prep.positive_number(whole.get("duration")))
-    if not duration:
-        raise SheetError("The film has no length")
     frame = 0.04
     for key in ("avg_frame_rate", "r_frame_rate"):
         top, _, bottom = str(video.get(key, "")).partition("/")
@@ -239,36 +241,46 @@ def probe_film(tools, path):
             frame = int(bottom) / int(top)
             break
     starts = [prep.finite_number(s.get("start_time")) for s in (video, whole)]
-    offset = max(0.0, starts[0] - starts[1]) if None not in starts else 0.0
-    return {"duration": duration, "frame": frame, "offset": offset, "index": video.get("index", 0)}
+    start = max(0.0, starts[0] - starts[1]) if None not in starts else 0.0
+    picture = prep.positive_number(video.get("duration"))
+    length = prep.positive_number(whole.get("duration"))
+    end = start + picture if picture else length
+    if not end:
+        raise SheetError("The film has no length")
+    names = str(whole.get("format_name", "")).split(",")
+    return {"start": start, "end": end, "length": length or end, "frame": frame,
+            "coarse": any(name in COARSE_FORMATS for name in names), "index": video.get("index", 0)}
 
 
 def scene_frames(tools, path, info):
-    """(seconds from the first frame, FFmpeg's scene score) of every frame."""
+    """(playback seconds, FFmpeg's scene score) of every frame."""
     output = tools.run("-i", path, "-map", "0:%d" % info["index"], "-vf",
                        "scale='min(320,iw)':-2,format=rgb24,select='gte(scene,0)',"
                        "metadata=print:file=-", "-an", "-sn", "-dn", "-f", "null", "-")
     frames = []
-    for match in re.finditer(r"pts_time:(\S+)\s+lavfi\.scene_score=(\S+)",
-                             output.decode("utf-8", "replace")):
-        seconds, score = prep.finite_number(match.group(1)), prep.finite_number(match.group(2))
-        if seconds is not None and score is not None:
-            frames.append((seconds, score))
+    # One block a frame; a frame may carry other values (a timecode) between these two.
+    for block in re.split(r"^frame:", output.decode("utf-8", "replace"), flags=re.M):
+        at = re.search(r"pts_time:(\S+)", block)
+        scored = re.search(r"lavfi\.scene_score=(\S+)", block)
+        if at and scored:
+            seconds, score = prep.finite_number(at.group(1)), prep.finite_number(scored.group(1))
+            if seconds is not None and score is not None:
+                frames.append((max(0.0, seconds), score))
     if not frames:
         raise SheetError("No picture could be decoded")
-    frames.sort()
-    return [(seconds - frames[0][0], score) for seconds, score in frames]
+    return sorted(frames)
 
 
 def take_picture(tools, path, info, seconds, boxes, size):
     """(width, height, RGB bytes) of the frame on screen at this moment, boxes burnt in first."""
     # Half a hundredth of a frame is left so that rounding cannot step to the next frame.
-    seek = min(seconds - info["frame"] * 0.99, info["duration"] - info["frame"] * 1.5)
+    seek = max(0.0, min(seconds - info["frame"] * 0.99, info["end"] - info["frame"] * 1.5))
+    early = max(0.0, seek - SEEK_MARGIN) if info["coarse"] else seek
     filters = ["scale=w='if(gt(sar,0),iw*sar,iw)':h=ih", "setsar=1", "format=yuv420p"]
     filters += series.cover_filters(boxes)
     filters += ["scale=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease:"
                 "force_divisible_by=2" % size, "format=rgb24"]
-    data = tools.run("-ss", "%.6f" % max(0.0, info["offset"] + seek), "-i", path, "-map",
+    data = tools.run("-ss", "%.6f" % early, "-i", path, "-ss", "%.6f" % (seek - early), "-map",
                      "0:%d" % info["index"], "-frames:v", "1", "-vf", ",".join(filters), "-f",
                      "image2pipe", "-c:v", "ppm", "pipe:1")
     header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
@@ -505,19 +517,19 @@ class _Run:
         return found
 
     def picture(self, film, info, seconds, size):
-        if seconds >= info["duration"] - 1e-6:
-            raise SheetError("%s is past the end of the film (%s)" %
-                             (series.clock_text(seconds), _length_text(info["duration"])))
+        if seconds >= info["end"] - 1e-6:
+            raise SheetError("%s is past the end of the picture (%s)" %
+                             (series.clock_text(seconds), _length_text(info["end"])))
         return take_picture(self.tools, film, info, seconds, self.boxes_at(seconds), size)
 
 
 def _moments(run, film, info):
     options = run.options
-    duration = info["duration"]
+    end = info["end"]
     if options["at"]:
         return list(options["at"]), []
     if options["every"]:
-        count = int(math.ceil(duration / options["every"] - 1e-9))
+        count = int(math.ceil(end / options["every"] - 1e-9))
         times = [i * options["every"] for i in range(max(1, count))]
         if len(times) <= options["max_pictures"]:
             return times, []
@@ -527,12 +539,12 @@ def _moments(run, film, info):
     frames = scene_frames(run.tools, film, info)
     notes = []
     reached = frames[-1][0] + info["frame"]
-    if reached < duration - max(1.0, 2 * info["frame"]):
+    if reached < end - max(1.0, 2 * info["frame"]):
         notes.append("the picture could only be decoded up to %s of %s" %
-                     (_length_text(reached), _length_text(duration)))
-        duration = reached
+                     (_length_text(reached), _length_text(end)))
+        end = reached
     times, cuts, left_out = choose_times(
-        frames, duration, scene=options["scene"], min_gap=options["min_gap"],
+        frames, end, scene=options["scene"], min_gap=options["min_gap"],
         max_gap=options["max_gap"], max_pictures=options["max_pictures"])
     if left_out:
         notes.append("--max-pictures left out %d of %d moments (%d scene changes found)" %
@@ -561,11 +573,11 @@ def _film_sheet(run, film):
                       "time": seconds, "subtitle": line,
                       "lines": layout.caption([(series.clock_text(seconds), 1),
                                                (line, SUBTITLE_LINES)])})
-    head = "Length %s | Size %.1f MB" % (_length_text(info["duration"]), identity[2] / MEGABYTE)
+    head = "Length %s | Size %.1f MB" % (_length_text(info["length"]), identity[2] / MEGABYTE)
     pdf, pages, used, more = fit_pdf(run.tools, layout, title, head, cells, options["max_bytes"])
     if prep.identity(film) != identity:
         raise SheetError("The film changed while it was read")
-    fields = {"pages": pages, "seconds": round(info["duration"], 3),
+    fields = {"pages": pages, "seconds": round(info["length"], 3),
               "pictures": [{"time": round(c["time"], 3), "subtitle": c["subtitle"]} for c in used]}
     return pdf, fields, notes + more
 
