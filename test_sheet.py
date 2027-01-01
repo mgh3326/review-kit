@@ -783,6 +783,17 @@ class SheetFolderTests(_FilmCase):
         self.assertEqual((out / "one.pdf").read_bytes(), kept)
         self.assertEqual(sorted(self.entries(out)), ["one-2.pdf", "one.pdf", "two-2.pdf"])
 
+    def test_a_console_without_korean_does_not_fail_the_film(self):
+        film = self.work / "안녕하세요.mp4"
+        colour_film(film, [("red", 2)])
+        raw = io.BytesIO()
+        console = io.TextIOWrapper(raw, encoding="cp1252")
+        with contextlib.redirect_stdout(console), contextlib.redirect_stderr(console):
+            result = sheet.build(film, self.work / "out-console", font=self.font)
+        console.flush()
+        self.assertEqual((result["made"], result["failed"]), (["안녕하세요.pdf"], []))
+        self.assertIn(b"\\uc548", raw.getvalue())
+
     def test_output_that_holds_other_files_is_refused(self):
         film = self.work / "a.mp4"
         colour_film(film, [("red", 2)])

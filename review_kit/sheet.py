@@ -44,6 +44,16 @@ class SheetError(ValueError):
     pass
 
 
+def _say(text, error=False):
+    """print() that a console without these letters cannot break."""
+    stream = sys.stderr if error else sys.stdout
+    try:
+        print(text, file=stream, flush=True)
+    except UnicodeEncodeError:
+        encoding = stream.encoding or "ascii"
+        print(text.encode(encoding, "backslashreplace").decode(encoding), file=stream, flush=True)
+
+
 # -- Values and lists --------------------------------------------------------
 
 def parse_time(text):
@@ -782,10 +792,10 @@ def _store(run, entry, pdf, fields, notes):
     _write(run.out / entry["pdf"], pdf)
     entry.update(fields, bytes=len(pdf), sha256=hashlib.sha256(pdf).hexdigest())
     for note in notes:
-        print("note: %s: %s" % (entry["pdf"], note), flush=True)
-    print("%s: %d pictures, %d page%s, %.2f MB" %
-          (entry["pdf"], len(entry["pictures"]), entry["pages"],
-           "" if entry["pages"] == 1 else "s", len(pdf) / MEGABYTE), flush=True)
+        _say("note: %s: %s" % (entry["pdf"], note))
+    _say("%s: %d pictures, %d page%s, %.2f MB" %
+         (entry["pdf"], len(entry["pictures"]), entry["pages"],
+          "" if entry["pages"] == 1 else "s", len(pdf) / MEGABYTE))
 
 
 def _taken_names(out, sheets):
@@ -835,7 +845,7 @@ def _plan_films(run, films, sheets, jobs):
         if entry and entry["film"]["sha256"] == seen["sha256"] \
                 and _up_to_date(run.out, entry, settings):
             current.append(entry["pdf"])
-            print("%s: up to date (%s)" % (film.name, entry["pdf"]), flush=True)
+            _say("%s: up to date (%s)" % (film.name, entry["pdf"]))
             continue
         name = entry["pdf"] if entry else _new_name(film.stem, taken)
         todo.append((film, entry, {"pdf": name, "film": seen, "settings": settings}))
@@ -896,10 +906,17 @@ def build(inputs, output, *, every=None, at=None, max_pictures=24, min_gap=2.0, 
         shutil.rmtree(run.work, ignore_errors=True)
 
 
+def _warn_unused_boxes(run):
+    unused = [number for _, _, number in run.options["boxes"] if number not in run.used_boxes]
+    if unused:
+        _say("WARNING: no picture is within %g s of --crop-note line %s: nothing was covered for "
+             "it" % (BOX_REACH, ", ".join(map(str, unused))), error=True)
+
+
 def _build_films(run, sheets, films, jobs):
     todo, current, failed = _plan_films(run, films, sheets, jobs)
     for item in failed:
-        print("FAILED %s: %s" % (item["film"], item["error"]), file=sys.stderr, flush=True)
+        _say("FAILED %s: %s" % (item["film"], item["error"]), error=True)
     # Entries of films that this run does not name stay as they are.
     made = []
     pool = ThreadPoolExecutor(jobs)
@@ -913,7 +930,7 @@ def _build_films(run, sheets, films, jobs):
             except (OSError, ValueError, RuntimeError, prep.PrepError) as exc:
                 error = _public_error(exc, film)
                 failed.append({"film": film.name, "error": error})
-                print("FAILED %s: %s" % (film.name, error), file=sys.stderr, flush=True)
+                _say("FAILED %s: %s" % (film.name, error), error=True)
                 continue
             if old is not None:
                 sheets.remove(old)
@@ -923,12 +940,10 @@ def _build_films(run, sheets, films, jobs):
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
     _save(run, sheets, failed)
-    unused = [number for _, _, number in run.options["boxes"] if number not in run.used_boxes]
-    if unused and made and not current:
-        print("WARNING: no picture is within %g s of --crop-note line %s: nothing was covered for "
-              "it" % (BOX_REACH, ", ".join(map(str, unused))), file=sys.stderr)
-    print("sheets: %d made, %d up to date, %d failed -> %s" %
-          (len(made), len(current), len(failed), run.out))
+    if made and not current:
+        _warn_unused_boxes(run)
+    _say("sheets: %d made, %d up to date, %d failed -> %s" %
+         (len(made), len(current), len(failed), run.out))
     return {"out": run.out, "made": made, "current": current, "failed": failed}
 
 
@@ -945,7 +960,7 @@ def _build_topic(run, sheets, topic, picks):
     old = next((e for e in sheets if e.get("topic") == title), None)
     failed = []
     if old and _up_to_date(run.out, old, settings):
-        print("%s: up to date" % old["pdf"])
+        _say("%s: up to date" % old["pdf"])
         return {"out": run.out, "made": [], "current": [old["pdf"]], "failed": failed}
     name = old["pdf"] if old else _new_name(title, _taken_names(run.out, sheets))
     entry = {"pdf": name, "topic": title, "settings": settings}
@@ -954,10 +969,7 @@ def _build_topic(run, sheets, topic, picks):
         sheets.remove(old)
     sheets.append(entry)
     _save(run, sheets, failed)
-    unused = [number for _, _, number in run.options["boxes"] if number not in run.used_boxes]
-    if unused:
-        print("WARNING: no picture is within %g s of --crop-note line %s: nothing was covered for "
-              "it" % (BOX_REACH, ", ".join(map(str, unused))), file=sys.stderr)
+    _warn_unused_boxes(run)
     return {"out": run.out, "made": [name], "current": [], "failed": failed}
 
 
