@@ -2,7 +2,7 @@
 
 Standard library and FFmpeg only. ``build()`` is the importable form of ``review-kit sheet``.
 """
-from bisect import bisect_left
+from bisect import bisect_left, insort
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import html
@@ -166,23 +166,21 @@ def choose_times(frames, duration, *, scene, min_gap, max_gap, max_pictures):
     """
     moments = [t for t, _ in frames]
     first = moments[0]
-    chosen = {}
-    for seconds, score in sorted((f for f in frames if f[1] >= scene and f[0] > first),
-                                 key=lambda f: (-f[1], f[0])):
-        at = bisect_left(sorted(chosen), seconds)
-        near = sorted(chosen)[max(0, at - 1):at + 1]
-        if all(abs(seconds - other) >= min_gap - 1e-6 for other in near):
-            chosen[seconds] = score
-    cuts = set(chosen)
-    if not chosen or min(chosen) - first >= min_gap - 1e-6:
-        chosen[first] = 0.0
+    points = []
+    for seconds, _ in sorted((f for f in frames if f[1] >= scene and f[0] > first),
+                             key=lambda f: (-f[1], f[0])):
+        at = bisect_left(points, seconds)
+        if all(abs(seconds - other) >= min_gap - 1e-6 for other in points[max(0, at - 1):at + 1]):
+            insort(points, seconds)
+    cuts = set(points)
+    if not points or points[0] - first >= min_gap - 1e-6:
+        points.insert(0, first)
 
     def snap(seconds):
         at = bisect_left(moments, seconds)
         near = moments[max(0, at - 1):at + 1]
         return min(near, key=lambda t: abs(t - seconds))
 
-    points = sorted(chosen)
     fill = []
     for low, high in zip([first] + points, points + [duration]):
         parts = int(math.ceil((high - low) / max_gap - 1e-9))
@@ -254,9 +252,12 @@ def probe_film(tools, path):
 
 def scene_frames(tools, path, info):
     """(playback seconds, FFmpeg's scene score) of every frame."""
-    output = tools.run("-i", path, "-map", "0:%d" % info["index"], "-vf",
-                       "scale='min(320,iw)':-2,format=rgb24,select='gte(scene,0)',"
-                       "metadata=print:file=-", "-an", "-sn", "-dn", "-f", "null", "-")
+    # This run decodes the whole film, so a long film gets longer than --timeout.
+    output = series._run_bytes(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(path), "-map",
+         "0:%d" % info["index"], "-vf", "scale='min(320,iw)':-2,format=rgb24,"
+         "select='gte(scene,0)',metadata=print:file=-", "-an", "-sn", "-dn", "-f", "null", "-"],
+        max(tools.timeout, 2 * info["length"]))
     frames = []
     # One block a frame; a frame may carry other values (a timecode) between these two.
     for block in re.split(r"^frame:", output.decode("utf-8", "replace"), flags=re.M):
@@ -719,6 +720,10 @@ def _open_out(out):
             if old.get("schema") != SCHEMA:
                 raise ValueError
             sheets = list(old["sheets"])
+            # The listed names are written to again: none may point outside the folder.
+            if any(Path(e["pdf"]).name != e["pdf"] or not e["pdf"].endswith(".pdf")
+                   for e in sheets):
+                raise ValueError
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             raise SheetError("%s is not a sheet manifest; choose another output folder" % manifest)
     elif readme.exists() and readme.read_bytes()[:len(README_FIRST_LINE)] != \
