@@ -108,13 +108,15 @@ def _parser():
     _site_parser(commands)
 
     from . import round as review_round, series
-    from . import play
+    from . import play, sheet
     play.add_arguments(commands.add_parser(
         "play", help="record a scripted phone session on a web page"))
     review_round.add_round_arguments(commands.add_parser(
         "round", help="collect findings and prepare a second review"))
     series.add_arguments(commands.add_parser(
         "series", help="order recorder films, split them and make stills for a reader"))
+    sheet.add_arguments(commands.add_parser(
+        "sheet", help="make a small picture PDF of each film, read instead of the film"))
 
     package = commands.add_parser("package", help="assemble videos, stills and a review request")
     package.add_argument("output", type=Path)
@@ -422,6 +424,9 @@ def main(argv=None):
         if args.command == "series":
             from . import series
             return series.main_from_args(args)
+        if args.command == "sheet":
+            from . import sheet
+            return sheet.main_from_args(args)
         config, backend, ledger_path = _backend_and_ledger(args)
         if args.command == "share" and args.share_command == "upload":
             manifest = _load_drive_manifest(args.drive_manifest)

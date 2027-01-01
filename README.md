@@ -7,6 +7,7 @@ Prepare, package, and share review material. `prep_video.py` remains available f
 ## Requirements
 
 - Python 3.10 or newer, standard library only.
+- `sheet` needs `ffmpeg` and `ffprobe` too, with the `mjpeg`, `ppm` encoders and the `select`, `metadata`, `scale` and `drawbox` filters; it does not need libx264. Its `drawtext` filter is optional (see [Sheet](#sheet-a-picture-pdf-to-read-instead-of-a-film)).
 - `ffmpeg` and `ffprobe` are needed only when preparing videos. They must be on PATH with libx264 and AAC encoders and the `scale` (with `in_range`/`out_range`), `setsar`, `fps`, `format`, and `setparams` filters. Encoding is always software libx264.
 - For video output, a local filesystem supporting hard links for atomic, no-overwrite finalization.
 - Node (version in `site/.nvmrc`) and `npm ci --prefix site` are needed only for `review-kit site`, the way FFmpeg is needed only for video. `site build` also uses the `handoffkeep` CLI (or `HANDOFFKEEP_URL` + `HANDOFFKEEP_TOKEN`), `gh` and `git` for the sources it reads. Every other command stays Python standard library only.
@@ -107,6 +108,46 @@ The start time comes from the file name (`--name-time`, default `YYYYMMDD-HHMMSS
 Give one camera's files at a time (two cameras show as `OVERLAP`). Binary data tracks are reported but not decoded. The same function is importable as `review_kit.series.build(inputs, output, ...)`.
 
 `prep_video.py` itself is unchanged unless you pass `--relative-paths`, which keeps absolute paths, user and host names (and source tags) out of its manifest and README.
+
+### Sheet: a picture PDF to read instead of a film
+
+`sheet` makes one small PDF for each film: the file name, length and size, then a grid of pictures with the time under each and the subtitle line of that moment.
+
+```bash
+review-kit sheet ./films -o ./sheets --jobs 4
+review-kit sheet talk.mp4 -o ./sheets --at 12.5,40,01:02.5
+review-kit sheet drive.mp4 -o ./sheets --every 30 --crop-note boxes.txt
+review-kit sheet ./films --topic "The same door" --pick moments.txt -o ./sheets
+```
+
+**Which pictures.** By default, a picture at each scene change (FFmpeg's scene score of at least `--scene`, 0.3), no two closer than `--min-gap` (2 s) and never more than `--max-gap` (10 s) without one, and at least three a film where it has the frames. Over `--max-pictures` (24), the pictures spread over the film stay. `--every N` takes one every N seconds (also held to `--max-pictures`, and it says so); `--at` takes exactly the times you name. Times are seconds, `mm:ss.s` or `h:mm:ss.s`, as a player shows them.
+
+**Page.** `--grid` is columns x rows (default `2x3`). A `.srt` or `.vtt` with the film's base name beside it supplies the subtitle of each moment (UTF-8 or UTF-16; a file that is neither is read as CP949, and that is printed). At most three lines are shown; a longer one ends in `...`. HDR films are not tone-mapped, so their pictures can look pale.
+
+**Text and fonts.** Titles, times and subtitles are drawn into the page as pictures, so a reader needs no font. Drawing needs a font file on the machine that makes the PDF:
+
+- Without `--font`, a system font that has every character is used: AppleGothic or Arial Unicode on macOS, Malgun Gothic on Windows, Nanum Gothic (Debian/Ubuntu: `apt install fonts-nanum`) or DejaVu on Linux. DejaVu has no Korean.
+- With `--font FILE`, FFmpeg's `drawtext` filter draws with it when your FFmpeg has that filter (Homebrew's `ffmpeg` formula does not). Without the filter, the font must have TrueType outlines (`.ttf`; many `.otf` and Noto CJK `.ttc` files do not), and text that needs shaping (Arabic, Hebrew, combining marks) is refused.
+
+A character the font cannot draw is an error that names it. Nothing is drawn as a blank or a box: that film gets no PDF, the other films go on.
+
+**Size.** A PDF stays within `--max-mb` (decimal, default 5): JPEG quality is lowered first, then pictures are left out, and either is printed.
+
+**Covering.** `--crop-note FILE` lists areas to cover with a plain black box before a picture goes in, one `time x y w h` a line, with x y w h as fractions of the picture (`12.5 0.40 0.62 0.15 0.08`). A line applies to pictures within 0.5 s of its time, in every film of the run; a line that met no picture is warned about. Make the PDF once, read the times under the pictures, then write the note. Nothing is searched for: plates and faces you did not list stay visible, as do other pictures of the same thing.
+
+**Folders.** Films are read where they lie and are never changed or moved; everything is written into `-o`, which may be on another disk. `MANIFEST.json` there records each film's size and SHA256, the settings and the time of every picture, and `README.md` lists the PDFs. A later run skips a film whose PDF, film, subtitle and settings are unchanged. A film that cannot be read is listed as not done, the rest go on, and the exit status is 1. `--jobs` (2) films are worked on at once.
+
+**Topic.** `--topic TITLE --pick LIST` makes one PDF, two columns, of moments from many films in the order of the list, with the film's name under each. A line is `film time note`:
+
+```text
+# film time note
+door-a.mp4 00:12 before the change
+"door b.mp4" 41.5 after it
+```
+
+A film is one of the films given on the command line (by name, with or without the suffix), else a path from the list's folder. A line that cannot be used stops the run, so that no comparison is silently short.
+
+The same function is importable as `review_kit.sheet.build(inputs, output, ...)`.
 
 ### Round: collect findings and ask for a second look
 
@@ -466,6 +507,8 @@ PYTHONPYCACHEPREFIX=/tmp/prep_video_pycache python3 test_prep_video.py && python
 On Windows or a different environment, choose a writable cache path or omit the environment assignment. Tests create tiny synthetic inputs and preserve results under `test_artifacts/`. Successful paths use real FFmpeg/ffprobe. Certain oversize, timeout, missing-tool, and validation-failure cases use explicit mocks. Tests cover audio/no audio, delayed/short audio, delayed-video rejection, odd dimensions, portrait, rotation 90, full/limited/unspecified color range (black/white pixel levels checked within ±3), a reproduction of the pre-fix full-range failure, HDR rejection, conflicting color tags, missing FFmpeg filters, one-frame clips, decimal/binary caps, strict size-cap and duration boundaries, silent inputs recorded as audio absent, Korean/space paths, collisions, bounded retries/floors, interruption without DONE, corrupted media, and final-metadata failure without DONE.
 
 `test_review_kit.py` uses a fake backend and no network. It covers mixed Drive/storage INDEX rows, Drive-only packages, ledger cleanup, capacity-based oldest-first pruning, re-signing without package re-upload, `MANIFEST.json` content and refresh, `verify` OK/missing/mismatch/extra, safe object keys, and AWS-published SigV4 signatures.
+
+`test_sheet.py` covers `sheet` on films made from FFmpeg's test sources, with a small font the test builds; CI runs it as part of `test_review_kit.py`. The drawtext test is skipped where FFmpeg lacks the filter. The PDFs are also opened by a second reader (pypdfium2 if installed, else macOS Quartz; on GitHub Actions the test installs a pinned pypdfium2 into a temporary folder).
 
 `test_site.py` covers the site: MDX escaping (hostile strings and a seeded fuzz), page generation on the synthetic fixtures in `fixtures/site/`, the hk/gh/git readers with fake runners, the build orchestration with a fake Astro, the deploy guard (`workers_dev`/`preview_urls`, env blocks, custom domain, token) and the bundle. `SiteBuildTest` runs the real nimbus build and checks the built HTML; it needs `npm ci --prefix site` and `REVIEW_KIT_SITE_BUILD=1` (CI's `site` job).
 

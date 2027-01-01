@@ -80,6 +80,46 @@ review-kit series ./recorder-files -o ./reader --join --still 20010101-000100.mp
 
 `prep_video.py`는 `--relative-paths`를 주지 않으면 그대로입니다. 주면 manifest와 README에 절대 경로·사용자·호스트 이름(과 원본 태그)을 쓰지 않습니다.
 
+### sheet: 영상 대신 읽는 사진 PDF
+
+`sheet`는 영상 하나당 작은 PDF 하나를 만듭니다. 파일 이름·길이·크기를 적고, 그 아래에 사진을 격자로 놓습니다. 사진마다 아래에 시각과 그 순간의 자막 한 줄을 적습니다.
+
+```bash
+review-kit sheet ./films -o ./sheets --jobs 4
+review-kit sheet talk.mp4 -o ./sheets --at 12.5,40,01:02.5
+review-kit sheet drive.mp4 -o ./sheets --every 30 --crop-note boxes.txt
+review-kit sheet ./films --topic "같은 문" --pick moments.txt -o ./sheets
+```
+
+**어떤 장면을 담나.** 기본은 장면이 바뀌는 곳(FFmpeg의 scene 점수가 `--scene` 0.3 이상)입니다. 사진 사이는 `--min-gap`(2초)보다 가깝지 않고 `--max-gap`(10초)보다 벌어지지 않으며, 프레임이 있으면 영상당 최소 3장입니다. `--max-pictures`(24)를 넘으면 영상 전체에 고르게 남깁니다. `--every N`은 N초마다 한 장(역시 `--max-pictures`까지이고, 넘치면 알려 줍니다), `--at`은 지정한 시각만 담습니다. 시각은 초, `mm:ss.s`, `h:mm:ss.s`이며 재생기에 보이는 시각입니다.
+
+**페이지.** `--grid`는 열 x 행(기본 `2x3`)입니다. 영상과 이름(확장자 제외)이 같은 `.srt`·`.vtt`가 옆에 있으면 그 순간의 자막을 씁니다(UTF-8·UTF-16, 둘 다 아니면 CP949로 읽고 그 사실을 알립니다). 자막은 최대 3줄이며 더 길면 `...`로 끝납니다. HDR 영상은 톤 매핑을 하지 않아 사진이 옅게 보일 수 있습니다.
+
+**글자와 글꼴.** 제목·시각·자막은 그림으로 그려 넣으므로 읽는 쪽에는 글꼴이 필요 없습니다. PDF를 만드는 기기에는 글꼴 파일이 있어야 합니다.
+
+- `--font`가 없으면 모든 글자를 가진 시스템 글꼴을 씁니다: macOS는 AppleGothic·Arial Unicode, Windows는 맑은 고딕, Linux는 나눔고딕(Debian/Ubuntu: `apt install fonts-nanum`)·DejaVu. DejaVu에는 한글이 없습니다.
+- `--font FILE`을 주면, FFmpeg에 `drawtext` 필터가 있을 때 그 필터로 그립니다(Homebrew의 `ffmpeg`에는 없습니다). 필터가 없으면 TrueType 윤곽선 글꼴(`.ttf`)이어야 하고(많은 `.otf`와 Noto CJK `.ttc`는 아닙니다), 글자 모양 조합이 필요한 글(아랍어·히브리어·결합 문자)은 거부합니다.
+
+글꼴에 없는 글자는 그 글자를 알려 주는 오류입니다. 빈칸이나 네모로 그리지 않습니다. 해당 영상은 PDF를 만들지 않고 나머지는 계속합니다.
+
+**크기.** PDF는 `--max-mb`(십진, 기본 5)를 넘지 않습니다. 먼저 JPEG 품질을 낮추고, 그래도 넘으면 사진을 뺍니다. 어느 쪽이든 출력으로 알립니다.
+
+**가리기.** `--crop-note FILE`에 `time x y w h`를 한 줄씩 적으면 사진을 넣기 전에 검은 상자로 가립니다. x y w h는 화면 비율입니다(`12.5 0.40 0.62 0.15 0.08`). 한 줄은 그 시각에서 0.5초 안의 사진에 적용되고, 실행한 모든 영상에 적용됩니다. 어느 사진에도 닿지 않은 줄은 경고합니다. PDF를 한 번 만들어 사진 아래 시각을 확인한 뒤 적으세요. 자동 검색은 하지 않습니다. 적지 않은 번호판과 얼굴, 같은 대상이 찍힌 다른 사진은 그대로 보입니다.
+
+**폴더.** 영상은 있는 자리에서 읽기만 하며 고치거나 옮기지 않습니다. 쓰는 곳은 `-o`뿐이고 다른 디스크여도 됩니다. 그 폴더의 `MANIFEST.json`에는 영상별 크기·SHA256, 설정, 사진 시각이, `README.md`에는 PDF 목록이 남습니다. 다음 실행에서 PDF·영상·자막·설정이 그대로인 영상은 건너뜁니다. 읽지 못하는 영상은 못 한 것으로 적고 나머지를 계속하며 종료 코드는 1입니다. `--jobs`(기본 2)개 영상을 동시에 처리합니다.
+
+**주제별 모음.** `--topic 제목 --pick 목록`은 여러 영상에서 고른 순간을 목록 순서대로 두 열 PDF 하나에 담고, 사진마다 영상 이름을 적습니다. 한 줄은 `영상 시각 메모`입니다.
+
+```text
+# film time note
+door-a.mp4 00:12 바꾸기 전
+"door b.mp4" 41.5 바꾼 뒤
+```
+
+영상은 명령줄에 준 영상의 이름(확장자는 빼도 됩니다)이거나, 목록 파일 폴더 기준의 경로입니다. 쓸 수 없는 줄이 있으면 비교가 몰래 빠지지 않도록 실행을 멈춥니다.
+
+`review_kit.sheet.build(inputs, output, ...)`로 가져다 쓸 수도 있습니다.
+
 ### round: 의견을 모으고 수정 결과를 다시 보여 주기
 
 사진이나 영상으로 검토를 시작하세요. 검토자에게는 각자 받을 `request-이름.md`와 `material/` 폴더를 건네고, 진행자는 `round.json`을 보관하세요. 배경 설명 없이 첫인상을 물을 때는 `blind`를 고르세요. 움직임은 `motion`, 화면은 `picture`, 소리는 `sound`, 규칙은 `rules`, 두 버전의 차이는 `compare`, 계속하고 싶은지는 `again`으로 물어볼 수 있습니다.
@@ -470,6 +510,8 @@ PYTHONPYCACHEPREFIX=/tmp/prep_video_pycache python3 test_prep_video.py && python
 설치된 FFmpeg로 0.017~1.4초 합성 영상을 생성합니다. 실제 기기 녹음이 아니며 생성 오디오는 테스트에서 `reconstructed`로 표기합니다. 음성/무음·홀수 크기·세로·회전 90·전체/제한/미지정 색 범위(흑/백 픽셀 값 ±3 검사)·수정 전 전체 범위 실패 재현·HDR 거부·색 태그 충돌·필터 부재·초단편·십진/이진 바이트 제한·입력 오류·도구 부재·출력 충돌·손상/시간 초과·검증 실패·재시도 상한/복구를 검사합니다. 재시도 크기 초과·디코딩 실패·시간 초과는 결정적인 검증을 위해 일부 함수를 모의 처리하며, 정상 변환·디코딩·크기/해시 검사는 실제 도구를 사용합니다. 결과는 `test_artifacts/test_results.json`, 로그와 합성 산출물로 남습니다. 원본 실영상 전체를 인코딩하지 않습니다.
 
 `test_review_kit.py`는 네트워크 없이 가짜 저장소를 사용합니다. Drive/스토리지 혼합 INDEX, Drive 전용 패키지, 원장 정리, 용량 기준 오래된 순서의 prune, 파일 재업로드 없는 resign, 안전한 객체 키, AWS 공개 SigV4 서명을 검사합니다.
+
+`test_sheet.py`는 FFmpeg 시험 소스로 만든 영상과 테스트가 직접 만드는 작은 글꼴로 `sheet`를 검사하며, CI에서는 `test_review_kit.py`에 포함되어 실행됩니다. drawtext 필터가 없는 FFmpeg에서는 해당 시험을 건너뜁니다. 만든 PDF는 두 번째 판독기로도 엽니다(pypdfium2가 있으면 그것, 아니면 macOS Quartz. GitHub Actions에서는 버전을 고정한 pypdfium2를 임시 폴더에 설치합니다).
 
 `test_site.py`는 MDX 이스케이프(악성 문자열·고정 시드 퍼즈), `fixtures/site/`의 합성 데이터로 페이지 생성, 가짜 실행기로 hk/gh/git 읽기, 가짜 Astro로 빌드 절차, 배포 가드(`workers_dev`/`preview_urls`·env 블록·custom domain·토큰), 번들을 검사합니다. `SiteBuildTest`는 실제 nimbus 빌드를 돌리며 `npm ci --prefix site`와 `REVIEW_KIT_SITE_BUILD=1`이 필요합니다(CI의 `site` 작업).
 

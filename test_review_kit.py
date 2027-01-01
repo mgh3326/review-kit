@@ -1306,5 +1306,9 @@ class BoardTests(unittest.TestCase):
         self.assertIsNone(board.image_size(self.root / "none.png"))
 
 
+# `review-kit sheet` has its own file; CI runs it as part of this suite.
+from test_sheet import *  # noqa: E402,F401,F403
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
