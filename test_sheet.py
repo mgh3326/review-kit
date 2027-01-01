@@ -644,6 +644,61 @@ class SheetFilmTests(_FilmCase):
                 for known in (4.0, 7.4, 12.0):
                     self.assertLessEqual(min(abs(t - shift - known) for t in times), 0.2, times)
 
+    def test_variable_frame_rate_shows_the_frame_on_screen(self):
+        # A frame every 4 s, then 30 a second for 2 s, then every 4 s again: a screen recording.
+        film = self.work / "vfr.mp4"
+        inputs = []
+        for colour, rate, seconds in (("red", "1/4", 8), ("blue", "1/4", 8), ("green", 30, 2),
+                                      ("white", "1/4", 8)):
+            inputs += ["-f", "lavfi", "-i",
+                       "color=%s:s=160x90:r=%s:d=%d" % (colour, rate, seconds)]
+        ffmpeg(*inputs, "-filter_complex", "[0][1][2][3]concat=n=4", "-fps_mode", "passthrough",
+               "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", film)
+
+        def shown(out, **options):
+            result, printed = self.build(film, out, **options)
+            self.assertEqual(result["failed"], [], printed)
+            times = [p["time"] for p in self.entries(out)["vfr.pdf"]["pictures"]]
+            colours = [colour_name(colour_at(i)) for i in pictures(read_pdf(out / "vfr.pdf"))]
+            return list(zip(times, colours)), printed
+
+        found, printed = shown(self.work / "vfr-auto")
+        self.assertNotIn("could only be decoded", printed)
+        for moment, colour in ((8.0, "blue"), (16.0, "green"), (18.0, "white")):
+            self.assertIn(colour, [c for t, c in found if abs(t - moment) <= 0.2], found)
+        # Inside a long frame, and in the last one, which no other frame follows.
+        found, _ = shown(self.work / "vfr-at", at="7,11,17,25")
+        self.assertEqual(found, [(7.0, "red"), (11.0, "blue"), (17.0, "green"), (25.0, "white")])
+
+    def test_films_whose_packets_have_no_times(self):
+        # MPEG-PS leaves most times out, and this one also states less than its 8 s of picture.
+        film = self.work / "program.mpg"
+        colour_film(self.work / "two.mp4", [("red", 4), ("blue", 4)])
+        ffmpeg("-i", self.work / "two.mp4", "-c:v", "mpeg2video", "-f", "mpeg", film)
+        out = self.work / "out-program"
+        result, printed = self.build(film, out, at="1,5,7.8")
+        self.assertEqual(result["failed"], [], printed)
+        self.assertEqual([colour_name(colour_at(i))
+                          for i in pictures(read_pdf(out / "program.pdf"))],
+                         ["red", "blue", "blue"])
+
+    def test_a_linked_film_keeps_its_name_and_subtitle(self):
+        store = self.work / "store"
+        shelf = self.work / "shelf"
+        store.mkdir()
+        shelf.mkdir()
+        shutil.copy(self.cuts, store / "0001.mp4")
+        try:
+            os.symlink(store / "0001.mp4", shelf / "talk.mp4")
+        except OSError:
+            self.skipTest("This system does not allow symbolic links")
+        (shelf / "talk.srt").write_text("1\n00:00:00,000 --> 00:00:04,000\nSecond line\n",
+                                        encoding="utf-8")
+        out = self.work / "out-link"
+        result, _ = self.build([shelf, store / "0001.mp4"], out, at="1")
+        self.assertEqual(result["made"], ["talk.pdf"])
+        self.assertEqual(self.entries(out)["talk.pdf"]["pictures"][0]["subtitle"], "Second line")
+
     def test_named_and_regular_times_and_the_cap(self):
         out = self.work / "out-at"
         self.build(self.cuts, out, at="12.5,1,00:05")
@@ -816,7 +871,7 @@ class SheetFolderTests(_FilmCase):
         self.assertFalse((self.work / "a.pdf").exists())
         with self.assertRaises(sheet.SheetError):
             self.build(film, self.work / "no" / "parent")
-        with self.assertRaises(series.SeriesError):
+        with self.assertRaisesRegex(sheet.SheetError, "does not exist"):
             self.build(self.work / "absent.mp4", self.work / "out-absent")
 
 
