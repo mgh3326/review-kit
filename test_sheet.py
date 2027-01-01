@@ -849,6 +849,28 @@ class SheetFolderTests(_FilmCase):
         self.assertEqual((result["made"], result["failed"]), (["안녕하세요.pdf"], []))
         self.assertIn(b"\\uc548", raw.getvalue())
 
+    def test_a_moved_film_keeps_its_pdf(self):
+        first, second = self.work / "first", self.work / "second"
+        first.mkdir()
+        second.mkdir()
+        colour_film(first / "a.mp4", [("red", 2)])
+        out = self.work / "out-moved"
+        self.build(first, out, at="1")
+        shutil.copy(first / "a.mp4", second / "a.mp4")
+        self.assertEqual(self.build(second, out, at="1")[0]["current"], ["a.pdf"])
+        colour_film(first / "a.mp4", [("blue", 2)])  # Another film, where the first one was.
+        self.assertEqual(self.build(first, out, at="1")[0]["made"], ["a-2.pdf"])
+        self.assertEqual(colour_name(colour_at(pictures(read_pdf(out / "a.pdf"))[0])), "red")
+        # Identical films keep their own entries, so that a second run changes nothing.
+        shutil.copy(second / "a.mp4", first / "a.mp4")
+        twins = self.work / "out-twins"
+        self.build([first, second], twins, at="1")
+        manifest = (twins / "MANIFEST.json").read_bytes()
+        result, _ = self.build([first, second], twins, at="1")
+        self.assertEqual((result["made"], sorted(result["current"])),
+                         ([], ["a-2.pdf", "a.pdf"]))
+        self.assertEqual((twins / "MANIFEST.json").read_bytes(), manifest)
+
     def test_output_that_holds_other_files_is_refused(self):
         film = self.work / "a.mp4"
         colour_film(film, [("red", 2)])

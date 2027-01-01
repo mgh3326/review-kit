@@ -903,14 +903,15 @@ def _plan_films(run, films, sheets, jobs):
             except (OSError, ValueError) as exc:
                 failed.append({"film": film.name, "error": _public_error(exc, film)})
     claimed = {}
-    # The same content under the same name first, so that a changed film takes no other's PDF.
-    for key in ("sha256", "source"):
+    # The same content under the same name first, so that a changed film takes no other's PDF;
+    # of identical films, each takes the PDF made from its own path.
+    for keys in (("sha256", "source"), ("sha256",), ("source",)):
         for film, seen in found:
             if film in claimed:
                 continue
             for entry in sheets:
                 listed = entry.get("film")
-                if (listed and listed["name"] == seen["name"] and listed[key] == seen[key]
+                if (listed and all(listed[key] == seen[key] for key in ("name",) + keys)
                         and all(entry is not other for other in claimed.values())):
                     claimed[film] = entry
                     break
@@ -922,6 +923,8 @@ def _plan_films(run, films, sheets, jobs):
         entry = claimed.get(film)
         if entry and entry["film"]["sha256"] == seen["sha256"] \
                 and _up_to_date(run.out, entry, settings):
+            # The film may have moved: a later, other film at its old path must not claim this PDF.
+            entry["film"] = seen
             current.append(entry["pdf"])
             _say("%s: up to date (%s)" % (film.name, entry["pdf"]))
             continue
